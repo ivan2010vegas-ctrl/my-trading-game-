@@ -1,0 +1,38 @@
+{
+  "name": "my-trading-game",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --webpack",
+    "dev:turbo": "next dev --turbopack",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint",
+    "check-db": "node scripts/check-db.mjs",
+    "check-realtime": "node scripts/check-realtime.mjs",
+    "test-chat": "node scripts/test-chat.mjs",
+    "test-capture": "node scripts/test-capture-rules.mjs",
+    "test-realtime": "node scripts/test-realtime-temp.mjs",
+    "test-hex": "node scripts/test-hex-unique.mjs",
+    "test-security": "node scripts/test-security.mjs"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.95.3",
+    "framer-motion": "^12.34.0",
+    "lucide-react": "^0.564.0",
+    "next": "16.1.6",
+    "react": "19.2.3",
+    "react-dom": "19.2.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4",
+    "@tauri-apps/cli": "^2.10.1",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^9",
+    "eslint-config-next": "16.1.6",
+    "tailwindcss": "^4",
+    "typescript": "^5"
+  }
+}

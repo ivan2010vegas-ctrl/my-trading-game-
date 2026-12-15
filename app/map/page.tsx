@@ -1,0 +1,1618 @@
+'use client'
+import { useEffect, useRef, useState } from 'react'
+import { createClient } from '@supabase/supabase-js'
+import Link from 'next/link'
+import FloatingChat from '../components/FloatingChat'
+import EventLog from '../components/EventLog'
+import { TankIcon } from './components/TankIcon'
+import { CityBuildings } from './components/CityBuildings'
+import { CityRoads } from './components/CityRoads'
+import { ExplosionEffect } from './components/ExplosionEffect'
+import { TankShellAnimation } from './components/TankShellAnimation'
+import {
+  SIZE, COLS, ROWS, BUILDING_TYPES, BUILDING_CATEGORIES, INFRA_BUILDING_IDS,
+  RESOURCE_ICONS, RESOURCE_TYPES, PLAYER_NAMES, PRESET_COLORS, hexCenter, hexPoints, hexesInRadius,
+  hexDistance, areNeighbors
+} from './constants'
+import { MapHeader } from './components/MapHeader'
+import { ResourcesPanel } from './components/ResourcesPanel'
+import { BuildPanel } from './components/BuildPanel'
+import { InfoModal } from './components/InfoModal'
+import { DipModal } from './components/DipModal'
+import { ResourceModal } from './components/ResourceModal'
+import { CapturePanel } from './components/CapturePanel'
+import { CreateModal } from './components/CreateModal'
+import { MicroHexGrid } from './components/MicroHexGrid'
+
+const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!)
+
+// ── Правила захвата и расширения ──
+const CAPTURE_MIN_SOLDIERS = 3      // минимум солдат для захвата чужой территории
+const EXPAND_MIN_SOLDIERS  = 1      // минимум солдат для расширения на пустой гекс
+const CAPTURE_RADIUS       = 2      // захватывать можно только в радиусе 2 от своих
+const EXPAND_RADIUS        = 2      // расширяться тоже только рядом со своими
+
+let soundEnabled = true
+function playSound(freq = 440, dur = 0.08, type: OscillatorType = 'sine', vol = 0.12) {
+  if (!soundEnabled) return
+  try {
+    const ctx = new (window.AudioContext || (window as any).webkitAudioContext)()
+    const osc = ctx.createOscillator(); const gain = ctx.createGain()
+    osc.type = type; osc.frequency.value = freq
+    gain.gain.setValueAtTime(vol, ctx.currentTime)
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur)
+    osc.connect(gain); gain.connect(ctx.destination)
+    osc.start(); osc.stop(ctx.currentTime + dur)
+    setTimeout(() => ctx.close(), dur * 1000 + 100)
+  } catch {}
+}
+function playExplosion() {
+  if (!soundEnabled) return
+  try {
+    const ctx = new (window.AudioContext || (window as any).webkitAudioContext)()
+    const buf = ctx.createBuffer(1, ctx.sampleRate * 0.6, ctx.sampleRate)
+    const data = buf.getChannelData(0)
+    for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.15))
+    const src = ctx.createBufferSource(); src.buffer = buf
+    const gain = ctx.createGain(); gain.gain.setValueAtTime(0.4, ctx.currentTime)
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.6)
+    src.connect(gain); gain.connect(ctx.destination); src.start()
+    setTimeout(() => ctx.close(), 800)
+  } catch {}
+}
+const sfx = {
+  click:   () => playSound(600, 0.07, 'sine', 0.10),
+  select:  () => playSound(880, 0.10, 'sine', 0.12),
+  build:   () => { playSound(440, 0.1, 'square', 0.08); setTimeout(() => playSound(660, 0.15, 'sine', 0.10), 80) },
+  capture: () => { playSound(330, 0.1, 'sawtooth', 0.06); setTimeout(() => playSound(550, 0.2, 'sine', 0.10), 100) },
+  error:   () => playSound(180, 0.15, 'sawtooth', 0.10),
+  expand:  () => playSound(520, 0.08, 'sine', 0.09),
+  launch:  () => { playSound(220, 0.3, 'sawtooth', 0.15); setTimeout(() => playSound(440, 0.2, 'sine', 0.1), 200) },
+  explosion: () => playExplosion(),
+  cannon:  () => { playSound(300, 0.2, 'sawtooth', 0.2); setTimeout(() => playSound(200, 0.3, 'triangle', 0.15), 50) },
+}
+
+
+function RocketAnimation({ from, to, onDone }: { from: {x:number,y:number}; to: {x:number,y:number}; onDone: () => void }) {
+  const [progress, setProgress] = useState(0)
+  const rafRef = useRef<number | null>(null)
+  const startRef = useRef<number>(0)
+  const DURATION = 1400
+
+  useEffect(() => {
+    const animate = (ts: number) => {
+      if (!startRef.current) startRef.current = ts
+      const p = Math.min((ts - startRef.current) / DURATION, 1)
+      setProgress(p)
+      if (p < 1) rafRef.current = requestAnimationFrame(animate)
+      else onDone()
+    }
+    rafRef.current = requestAnimationFrame(animate)
+    return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current) }
+  }, [])
+
+  const cx = from.x + (to.x - from.x) * progress
+  const cy = from.y + (to.y - from.y) * progress - Math.sin(progress * Math.PI) * 80
+  const trail = Array.from({ length: 8 }, (_, i) => {
+    const tp = Math.max(0, progress - i * 0.025)
+    return {
+      x: from.x + (to.x - from.x) * tp,
+      y: from.y + (to.y - from.y) * tp - Math.sin(tp * Math.PI) * 80,
+      op: (1 - i / 8) * 0.7
+    }
+  })
+
+  return (
+    <g style={{ pointerEvents: 'none' }}>
+      {trail.map((t, i) => (
+        <circle key={i} cx={t.x} cy={t.y} r={4 - i * 0.4} fill="#f97316" opacity={t.op} />
+      ))}
+      <circle cx={cx} cy={cy} r={5} fill="#fcd34d" opacity={0.9} />
+      <text x={cx} y={cy + 1} textAnchor="middle" fontSize="18" style={{ userSelect: 'none' }}>🚀</text>
+    </g>
+  )
+}
+
+
+
+export default function MapPage() {
+  const [terrain, setTerrain]           = useState<any[]>([])
+  const [territories, setTerritories]   = useState<any[]>([])
+  const [players, setPlayers]           = useState<any[]>([])
+  const [buildings, setBuildings]       = useState<any[]>([])
+  const [hexRes, setHexRes]             = useState<any[]>([])
+  const [diplomacy, setDiplomacy]       = useState<any[]>([])
+  const [mapTanks, setMapTanks]         = useState<any[]>([])
+  const [logs, setLogs]                 = useState<string[]>([])
+
+  // Состояния для истории событий
+  const [events, setEvents]             = useState<any[]>([])
+  const [showEventLog, setShowEventLog] = useState(false)
+
+  const [expandMode, setExpandMode]     = useState(false)
+  const [expandId, setExpandId]         = useState<string | null>(null)
+  const [deleteMode, setDeleteMode]     = useState(false)
+  const [ctxMenu, setCtxMenu]           = useState<any>(null)
+
+  const [rocketMode, setRocketMode]     = useState(false)
+  const [rocketSrc, setRocketSrc]       = useState<{col:number,row:number}|null>(null)
+  const [rocketTarget, setRocketTarget] = useState<{col:number,row:number}|null>(null)
+  const [rocketAnim, setRocketAnim]     = useState<{from:{x:number,y:number},to:{x:number,y:number}}|null>(null)
+  const [explosionCells, setExplosionCells] = useState<{col:number,row:number}[]>([])
+  const [redFlashCells, setRedFlashCells] = useState<{col:number,row:number}[]>([])
+
+  const [tankMoveMode, setTankMoveMode] = useState(false)
+  const [selectedTank, setSelectedTank] = useState<any>(null)
+
+  // Состояния для стрельбы танка
+  const [tankFireMode, setTankFireMode] = useState(false)
+  const [firingTank, setFiringTank]     = useState<any>(null)
+  const [tankTarget, setTankTarget]     = useState<{col:number,row:number}|null>(null)
+  const [tankFireAnim, setTankFireAnim] = useState<{from:{x:number,y:number},to:{x:number,y:number}}|null>(null)
+
+  const [captureMode, setCaptureMode]   = useState(false)
+  const [capturePanel, setCapturePanel] = useState<any>(null)
+
+  const [createModal, setCreateModal]   = useState<any>(null)
+  const [buildPanel, setBuildPanel]     = useState<any>(null)
+  const [buildTab, setBuildTab]         = useState<'military'|'infrastructure'|'industry'>('industry')
+  const [buildCount, setBuildCount]     = useState(1)
+  const [infoModal, setInfoModal]       = useState<any>(null)
+  const [dipModal, setDipModal]         = useState<any>(null)
+  const [resourceModal, setResourceModal] = useState<any>(null)
+  const [resourcesPanel, setResourcesPanel] = useState(false)
+  const [statsPanel, setStatsPanel]     = useState(false)
+  const [rocketPanel, setRocketPanel]   = useState<any>(null)
+  const [tankPanel, setTankPanel]       = useState<any>(null)
+  const [demolishPanel, setDemolishPanel] = useState<any>(null)
+
+  const [selPlayer, setSelPlayer] = useState('')
+  const [selColor, setSelColor]   = useState('#ef4444')
+  const [myGP, setMyGP]           = useState<any>(null)
+  const [timeLeft, setTimeLeft]   = useState(60)
+  const [soundOn, setSoundOn]     = useState(true)
+
+  const [myResources, setMyResources] = useState({
+    bricks:0,steel:0,energy:0,bombs:0,details:0,tax:0,population:0,soldiers:0,rockets:0,tanks:0,
+    bricksPerCycle:0,steelPerCycle:0,energyPerCycle:0,bombsPerCycle:0,detailsPerCycle:0,
+    taxPerCycle:0,popPerCycle:0,soldiersPerCycle:0,rocketsPerCycle:0,tanksPerCycle:0,
+    productionCosts:{bricks:0,steel:0,energy:0}
+  })
+  const [bonusSources, setBonusSources] = useState({ brickTerritories:0,steelTerritories:0,energyTerritories:0,energyExtra:0 })
+  const [cityAnimCounts, setCityAnimCounts] = useState<Record<string,number>>({})
+
+  // Добавляем ref для контейнера карты
+  const mapContainerRef = useRef<HTMLDivElement>(null)
+  // Таймеры анимации городов — чтобы очищать их при размонтировании
+  const cityTimers = useRef<ReturnType<typeof setTimeout>[]>([])
+
+  const doUpgrade = async (building: any) => {
+    if (!myGP || building.owner_id !== myGP.id) {
+      sfx.error()
+      alert('Это не ваше здание!')
+      return
+    }
+    const bt = BUILDING_TYPES.find(t => t.id === building.building_type)
+    if (!bt) return
+
+    const currentLevel = building.level || 1
+    if (currentLevel >= 3) {
+      sfx.error()
+      alert('Максимальный уровень здания — 3')
+      return
+    }
+
+    // Стоимость апгрейда = половина стоимости постройки (округлённо)
+    const upgradeCost = {
+      bricks: Math.ceil(bt.costBricks / 2),
+      steel: Math.ceil(bt.costSteel / 2),
+      energy: Math.ceil(bt.costEnergy / 2),
+      money: Math.ceil(bt.costMoney / 2)
+    }
+
+    const cp = players.find(p => p.id === myGP.id) || myGP
+    if ((cp.bricks_reserve || 0) < upgradeCost.bricks ||
+        (cp.steel_reserve || 0) < upgradeCost.steel ||
+        (cp.energy_reserve || 0) < upgradeCost.energy ||
+        (cp.money || 0) < upgradeCost.money) {
+      sfx.error()
+      alert('Недостаточно ресурсов для улучшения!')
+      return
+    }
+
+    // Списываем ресурсы
+    await sb.from('players').update({
+      bricks_reserve: (cp.bricks_reserve || 0) - upgradeCost.bricks,
+      steel_reserve: (cp.steel_reserve || 0) - upgradeCost.steel,
+      energy_reserve: (cp.energy_reserve || 0) - upgradeCost.energy,
+      money: (cp.money || 0) - upgradeCost.money,
+    }).eq('id', myGP.id)
+
+    // Повышаем уровень здания
+    const newLevel = currentLevel + 1
+    await sb.from('buildings').update({ level: newLevel }).eq('id', building.id)
+
+    sfx.build()
+    fetchAll()
+    addLog(`⬆️ Здание ${bt.label} улучшено до ${newLevel} уровня на (${building.hex_x},${building.hex_y})`)
+    addEvent('success', '⬆️ Улучшение', `${bt.label} улучшен до ${newLevel} уровня на (${building.hex_x},${building.hex_y})`, { building: building.id, level: newLevel })
+  }
+
+  // Функция для записи события в БД
+  const addEvent = async (type: string, title: string, message: string, data?: any) => {
+    if (!myGP) return
+    try {
+      const { error } = await sb.from('event_log').insert({
+        player_id: myGP.id,
+        type,
+        title,
+        message,
+        data: data || {}
+      })
+      if (error) console.error('Error adding event:', error)
+      // Локально обновим через fetchEvents, но можно и сразу добавить
+      fetchEvents()
+    } catch (e) {
+      console.error('addEvent error:', e)
+    }
+  }
+
+  // Загрузка событий текущего игрока
+  const fetchEvents = async () => {
+    if (!myGP) return
+    const { data, error } = await sb
+      .from('event_log')
+      .select('*')
+      .eq('player_id', myGP.id)
+      .order('created_at', { ascending: false })
+      .limit(50)
+    if (!error && data) setEvents(data)
+  }
+
+  // ── Проверка правил захвата/расширения ──
+  // Возвращает { ok, reason } — можно ли захватить этот гекс.
+  const canCapture = (col: number, row: number, opts?: { expand?: boolean }): { ok: boolean; reason?: string } => {
+    const me = players.find(p => p.id === myGP?.id) || myGP
+    if (!me) return { ok: false, reason: 'Игрок не найден' }
+
+    // 1. Сначала нужно основать поселение — нельзя захватывать без своих территорий
+    const myTerrs = territories.filter(t => t.owner_id === me.id)
+    if (myTerrs.length === 0) {
+      return { ok: false, reason: 'Сначала основайте поселение (меню → Основать государство)' }
+    }
+
+    // 2. Захватывать можно только рядом со своими территориями
+    const radius = opts?.expand ? EXPAND_RADIUS : CAPTURE_RADIUS
+    const nearOwn = myTerrs.some(t => hexDistance(t.x, t.y, col, row) <= radius)
+    if (!nearOwn) {
+      return { ok: false, reason: `Слишком далеко от ваших земель (нужно в радиусе ${radius})` }
+    }
+
+    // 3. Нужны солдаты
+    const needSoldiers = opts?.expand ? EXPAND_MIN_SOLDIERS : CAPTURE_MIN_SOLDIERS
+    if ((me.soldiers || 0) < needSoldiers) {
+      return { ok: false, reason: `Нужно минимум ${needSoldiers} солдат (у вас ${Math.floor(me.soldiers || 0)})` }
+    }
+
+    return { ok: true }
+  }
+
+  // Генерация ландшафта (горы, лес)
+  const generateTerrain = async () => {
+    const centers: { col: number; row: number; type: string }[] = []
+    const numCenters = 8 + Math.floor(Math.random() * 5) // 8–12 центров
+    for (let i = 0; i < numCenters; i++) {
+      const type = Math.random() < 0.4 ? 'mountain' : 'forest' // 40% гор, 60% леса
+      const col = Math.floor(Math.random() * COLS)
+      const row = Math.floor(Math.random() * ROWS)
+      centers.push({ col, row, type })
+    }
+
+    const terrainMap: string[][] = Array(ROWS)
+      .fill(0)
+      .map(() => Array(COLS).fill('plain'))
+
+    for (let row = 0; row < ROWS; row++) {
+      for (let col = 0; col < COLS; col++) {
+        let minDist = Infinity
+        let bestType = 'plain'
+        for (const c of centers) {
+          // приблизительное гексагональное расстояние (можно улучшить)
+          const dist = Math.abs(col - c.col) + Math.abs(row - c.row)
+          if (dist < minDist) {
+            minDist = dist
+            bestType = c.type
+          }
+        }
+        if (minDist < 5) {
+          terrainMap[row][col] = bestType
+        }
+      }
+    }
+
+    const terrainData = []
+    for (let row = 0; row < ROWS; row++) {
+      for (let col = 0; col < COLS; col++) {
+        // Колонка в базе называется terrain (не type) — иначе insert
+        // падал и карта оставалась без гор и леса.
+        terrainData.push({ x: col, y: row, terrain: terrainMap[row][col] })
+      }
+    }
+
+    const { error } = await sb.from('map_terrain').insert(terrainData)
+    // 23505 = рельеф уже создан другим игроком (уникальность по x,y).
+    // Это не ошибка — просто перечитываем карту.
+    if (error && error.code !== '23505') console.error('Terrain generation error:', error)
+    else fetchAll()
+  }
+
+  const generateRandomResources = async () => {
+    const { count, error: cErr } = await sb.from('hex_resources').select('*',{count:'exact',head:true})
+    // Если чтение не удалось — не генерируем, иначе создадим дубли
+    if (cErr) { console.error('Resources count error:', cErr); return }
+    if (count && count > 0) return
+    const positions = new Set<string>()
+    while (positions.size < 12) {
+      positions.add(`${Math.floor(Math.random()*COLS)},${Math.floor(Math.random()*ROWS)}`)
+    }
+    const resources = Array.from(positions).map((pos:string) => {
+      const [col,row] = pos.split(',').map(Number)
+      const type = RESOURCE_TYPES[Math.floor(Math.random()*RESOURCE_TYPES.length)]
+      return { x:col,y:row,resource_type:type,bonus_percent:15,is_claimed:false,claimed_by:null }
+    })
+    const { error } = await sb.from('hex_resources').insert(resources)
+    // 23505 = часть гексов уже занята другим игроком — это нормально
+    if (error && error.code !== '23505') console.error('Generate error:',error)
+    else fetchAll()
+  }
+
+  const fetchAll = async () => {
+    const [{ data:t },{ data:p },{ data:b },{ data:hr },{ data:dip },{ data:mt },{ data:terrData }] = await Promise.all([
+      sb.from('territories').select('*'),
+      sb.from('players').select('*'),
+      sb.from('buildings').select('*').neq('status','destroyed'),
+      sb.from('hex_resources').select('*'),
+      sb.from('diplomacy').select('*'),
+      sb.from('map_tanks').select('*'),
+      sb.from('map_terrain').select('*'),
+    ])
+    if (t) setTerritories(t)
+    if (p) { setPlayers(p); setMyGP((prev:any) => prev ? p.find((pl:any)=>pl.id===prev.id)||prev : null) }
+    if (b) setBuildings(b)
+    if (hr) { setHexRes(hr); if(hr.length===0) await generateRandomResources() }
+    if (dip) setDiplomacy(dip)
+    if (mt) setMapTanks(mt)
+    if (terrData) {
+      if (terrData.length === 0) {
+        await generateTerrain()
+      } else {
+        setTerrain(terrData)
+      }
+    }
+  }
+
+  useEffect(() => {
+    const savedId = localStorage.getItem('mapPlayerId')
+    if (!savedId) { window.location.href = '/lobby'; return }
+    sb.from('players').select('*').eq('id', savedId).single().then(({ data }) => {
+      if (data) setMyGP(data)
+      else {
+        localStorage.removeItem('mapPlayerId')
+        localStorage.removeItem('gameSessionId')
+        window.location.href = '/lobby'
+      }
+    })
+    fetchAll()
+
+    // ── Realtime: обновляем ТОЛЬКО изменившуюся таблицу ──
+    // Раньше на любое изменение перезагружались все 7 таблиц сразу —
+    // это вызывало "мигание" карты и рассинхрон между игроками.
+    const applyChange = (table: string, payload: any) => {
+      const ev = payload.eventType
+      const row = payload.new
+      const old = payload.old
+
+      const upsert = (list: any[], item: any, key = 'id') => {
+        if (!item) return list
+        const i = list.findIndex(x => x[key] === item[key])
+        if (i === -1) return [...list, item]
+        const copy = list.slice(); copy[i] = item; return copy
+      }
+      const remove = (list: any[], item: any, key = 'id') =>
+        item ? list.filter(x => x[key] !== item[key]) : list
+
+      if (table === 'territories') {
+        if (ev === 'DELETE') setTerritories(l => remove(l, old))
+        else setTerritories(l => upsert(l, row))
+      } else if (table === 'buildings') {
+        if (ev === 'DELETE') setBuildings(l => remove(l, old))
+        else setBuildings(l => upsert(l, row))
+      } else if (table === 'hex_resources') {
+        if (ev === 'DELETE') setHexRes(l => remove(l, old))
+        else setHexRes(l => upsert(l, row))
+      } else if (table === 'players') {
+        if (ev === 'DELETE') {
+          setPlayers(l => remove(l, old))
+        } else {
+          setPlayers(l => upsert(l, row))
+          // Обновляем и «своего» игрока, чтобы деньги/армия были актуальны
+          setMyGP((prev: any) => (prev && row && prev.id === row.id) ? row : prev)
+        }
+      } else if (table === 'map_tanks') {
+        if (ev === 'DELETE') setMapTanks(l => remove(l, old))
+        else setMapTanks(l => upsert(l, row))
+      } else if (table === 'map_terrain') {
+        if (ev === 'DELETE') setTerrain(l => remove(l, old))
+        else setTerrain(l => upsert(l, row))
+      } else if (table === 'diplomacy') {
+        if (ev === 'DELETE') setDiplomacy(l => remove(l, old))
+        else setDiplomacy(l => upsert(l, row))
+      }
+    }
+
+    const ch = sb.channel('map-rt-v2')
+      .on('postgres_changes',{event:'*',schema:'public',table:'territories'},   p => applyChange('territories', p))
+      .on('postgres_changes',{event:'*',schema:'public',table:'buildings'},     p => applyChange('buildings', p))
+      .on('postgres_changes',{event:'*',schema:'public',table:'hex_resources'}, p => applyChange('hex_resources', p))
+      .on('postgres_changes',{event:'*',schema:'public',table:'players'},       p => applyChange('players', p))
+      .on('postgres_changes',{event:'*',schema:'public',table:'map_tanks'},     p => applyChange('map_tanks', p))
+      .on('postgres_changes',{event:'*',schema:'public',table:'map_terrain'},   p => applyChange('map_terrain', p))
+      .on('postgres_changes',{event:'*',schema:'public',table:'diplomacy'},     p => applyChange('diplomacy', p))
+      .subscribe()
+    return () => { sb.removeChannel(ch) }
+  }, [])
+
+  // Подписка на новые события
+  useEffect(() => {
+    if (!myGP) return
+    fetchEvents()
+    const subscription = sb
+      .channel('event-log')
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'event_log', filter: `player_id=eq.${myGP.id}` },
+        (payload) => {
+          const newEvent = payload.new
+          setEvents(prev => [newEvent, ...prev].slice(0, 50))
+          // Здесь можно добавить уведомление (тост)
+          // Например, использовать alert или библиотеку уведомлений
+        }
+      )
+      .subscribe()
+
+    return () => {
+      sb.removeChannel(subscription)
+    }
+    // Зависимость по id, а не по объекту: myGP пересоздаётся при каждом
+    // обновлении игрока (раз в минуту и чаще), и канал рвался бы заново,
+    // теряя события в момент переподключения.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [myGP?.id])
+
+  useEffect(() => {
+    const h = () => setCtxMenu(null)
+    window.addEventListener('click', h)
+    return () => window.removeEventListener('click', h)
+  },[])
+
+  // Города появляются постепенно + распространение на соседей
+  useEffect(() => {
+    territories.forEach(t => {
+      const stab = t.stability || 0
+      const targetCount = stab >= 100 ? 3 : stab >= 75 ? 2 : stab >= 50 ? 1 : 0
+      const key = `${t.x}_${t.y}`
+      const current = cityAnimCounts[key] ?? 0
+      
+      if (targetCount > current) {
+        // Задержка считается ОДИН раз на весь цикл — иначе здание №2
+        // могло появиться раньше здания №1 (задержки не упорядочены).
+        const baseDelay = Math.random() * 3000 + 500
+        for (let i = current; i < targetCount; i++) {
+          const timer = setTimeout(() => {
+            setCityAnimCounts(prev => ({ ...prev, [key]: Math.max(prev[key]??0, i+1) }))
+          }, baseDelay * (i - current + 1))
+          cityTimers.current.push(timer)
+        }
+      }
+      
+      // Если стабильность 100 — распространяем города на соседние гексы
+      if (stab >= 100) {
+        const neighbors = [
+          {dx:-1,dy:0},{dx:1,dy:0},{dx:0,dy:-1},{dx:0,dy:1},{dx:-1,dy:-1},{dx:1,dy:1}
+        ]
+        neighbors.forEach(({dx,dy}) => {
+          const nx = t.x + dx, ny = t.y + dy
+          if (nx >= 0 && nx < COLS && ny >= 0 && ny < ROWS) {
+            const neighborTerr = territories.find(nt => nt.x === nx && nt.y === ny)
+            if (neighborTerr && neighborTerr.owner_id === t.owner_id) {
+              const nkey = `${nx}_${ny}`
+              const nStab = neighborTerr.stability || 0
+              if (nStab >= 50 && !cityAnimCounts[nkey]) {
+                const delay = Math.random() * 10000 + 2000
+                const timer = setTimeout(() => {
+                  setCityAnimCounts(prev => ({ ...prev, [nkey]: 1 }))
+                }, delay)
+                cityTimers.current.push(timer)
+              }
+            }
+          }
+        })
+      }
+    })
+    // Чистим таймеры при размонтировании, иначе они копятся
+    return () => { cityTimers.current.forEach(clearTimeout); cityTimers.current = [] }
+  }, [territories])
+
+  // 4-е здание появляется после 100%
+  useEffect(() => {
+    territories.forEach(t => {
+      const key = `${t.x}_${t.y}`
+      if ((t.stability||0) >= 100 && (cityAnimCounts[key]??0) === 3) {
+        const delay = Math.random() * 9000 + 1000
+        const timer = setTimeout(() => {
+          setCityAnimCounts(prev => {
+            if ((prev[key]??0) >= 4) return prev
+            return { ...prev, [key]: 4 }
+          })
+        }, delay)
+        cityTimers.current.push(timer)
+      }
+    })
+  }, [territories, cityAnimCounts])
+
+  const calculateStabilityForHex = (terrX:number, terrY:number, localBuildings:any[]): number => {
+    let stability = 0; let hasInfra = false
+    localBuildings.forEach(b => {
+      if (b.status !== 'completed') return
+      if (INFRA_BUILDING_IDS.has(b.building_type)) hasInfra = true
+      stability += 25
+    })
+    if (hasInfra) stability = Math.max(stability, 50)
+    return Math.min(stability, 100)
+  }
+  
+  const recalculateAllStability = async () => {
+    const updates = territories.map(t => {
+      const localBuilds = buildings.filter(b => b.hex_x===t.x && b.hex_y===t.y && b.status==='completed')
+      return sb.from('territories').update({ stability: calculateStabilityForHex(t.x,t.y,localBuilds) }).eq('id',t.id)
+    })
+    await Promise.all(updates); fetchAll()
+  }
+
+  const produceResources = async () => {
+    const savedId = localStorage.getItem('mapPlayerId')
+    if (!savedId) return
+    const [{ data:fp },{ data:ft },{ data:fb },{ data:fr }] = await Promise.all([
+      sb.from('players').select('*').eq('id',savedId).single(),
+      sb.from('territories').select('*').eq('owner_id',savedId),
+      sb.from('buildings').select('*').eq('owner_id',savedId).eq('status','completed'),
+      sb.from('hex_resources').select('*'),
+    ])
+    if (!fp || !ft) return
+    
+
+    let brickBonus=0,steelBonus=0,energyBonus=0,energyExtra=0
+    ft.forEach((terr:any) => {
+      const res = fr?.find((r:any)=>r.x===terr.x&&r.y===terr.y)
+      if (res) {
+        if(res.resource_type==='bricks') brickBonus+=0.15
+        if(res.resource_type==='steel')  steelBonus+=0.15
+        if(res.resource_type==='energy') { energyBonus+=0.15; energyExtra+=40 }
+      }
+    })
+    let bricksPerCycle=Math.floor(100*(1+brickBonus))
+    let steelPerCycle =Math.floor(80*(1+steelBonus))
+    let energyPerCycle=Math.floor(60*(1+energyBonus)+energyExtra)
+    let bombsPerCycle=0,detailsPerCycle=0,taxPerCycle=0,soldiersPerCycle=0,rocketsPerCycle=0,tanksPerCycle=0
+
+    fb?.forEach((b:any) => {
+      const bt = BUILDING_TYPES.find(t=>t.id===b.building_type)
+      if (!bt) return
+      if(bt.produces==='bombs')    bombsPerCycle    += bt.produceAmount
+      if(bt.produces==='details')  detailsPerCycle  += bt.produceAmount
+      if(bt.produces==='tax')      taxPerCycle      += bt.produceAmount
+      if(bt.produces==='energy')   energyPerCycle   += bt.produceAmount
+      if(bt.produces==='bricks')   bricksPerCycle   += bt.produceAmount
+      if(bt.produces==='steel')    steelPerCycle    += bt.produceAmount
+      if(bt.produces==='soldiers') soldiersPerCycle += bt.produceAmount
+      if(bt.produces==='rockets')  rocketsPerCycle  += bt.produceAmount
+      if(bt.produces==='tanks')    tanksPerCycle    += bt.produceAmount
+    })
+
+    const highStabCount = ft.filter((t:any)=>(t.stability||0)>=50).length
+    const popGain = parseFloat((highStabCount*0.05).toFixed(4))
+
+    // Прибавление делает база одной командой (RPC). Раньше код
+    // писал абсолютные значения из старого снимка — и любая
+    // трата игрока за эту секунду терялась (или создавались лишние деньги).
+    const { error } = await sb.rpc('add_my_resources', {
+      d_money:    0,
+      d_bricks:   bricksPerCycle,
+      d_steel:    steelPerCycle,
+      d_energy:   energyPerCycle,
+      d_bombs:    bombsPerCycle,
+      d_details:  detailsPerCycle,
+      d_tax:      taxPerCycle,
+      d_pop:      popGain,
+      d_soldiers: soldiersPerCycle,
+      d_rockets:  rocketsPerCycle,
+      d_tanks:    tanksPerCycle,
+    })
+    if (error) {
+      // Понятная подсказка, если не применён supabase-fix-atomic.sql
+      if (/function|schema cache/i.test(error.message)) {
+        console.error('⚠ Запустите supabase-fix-atomic.sql в Supabase — иначе производство не работает.')
+      }
+      console.error('produceResources error:',error)
+    }
+    else { fetchAll(); addLog(`✅ +${bricksPerCycle}🧱 +${steelPerCycle}🔩 +${energyPerCycle}⚡ +${popGain}👶`) }
+  }
+
+  useEffect(() => {
+    // Таймер производства теперь ГЛОБАЛЬНЫЙ (app/components/GlobalProduction.tsx)
+    // и работает на всех страницах. Здесь только показываем обратный отсчёт,
+    // чтобы не начислять ресурсы дважды.
+    const interval = setInterval(() => {
+      setTimeLeft(prev => (prev <= 1 ? 60 : prev - 1))
+    }, 1000)
+    return () => clearInterval(interval)
+  }, [])
+
+  const updateLocalResources = () => {
+    if (!myGP) return
+    const cp = players.find(p=>p.id===myGP.id)||myGP
+    const myTerrs  = territories.filter(t=>t.owner_id===cp.id)
+    const myBuilds = buildings.filter(b=>b.owner_id===cp.id&&b.status==='completed')
+
+    let brickBonus=0,steelBonus=0,energyBonus=0,energyExtra=0
+    let brickCount=0,steelCount=0,energyCount=0
+    myTerrs.forEach(terr => {
+      const res = hexRes.find(r=>r.x===terr.x&&r.y===terr.y)
+      if(res){
+        if(res.resource_type==='bricks'){ brickBonus+=0.15; brickCount++ }
+        if(res.resource_type==='steel') { steelBonus+=0.15; steelCount++ }
+        if(res.resource_type==='energy'){ energyBonus+=0.15; energyExtra+=40; energyCount++ }
+      }
+    })
+    setBonusSources({ brickTerritories:brickCount,steelTerritories:steelCount,energyTerritories:energyCount,energyExtra })
+
+    let bricksPerCycle=100*(1+brickBonus),steelPerCycle=80*(1+steelBonus),energyPerCycle=60*(1+energyBonus)+energyExtra
+    let bombsPerCycle=0,detailsPerCycle=0,taxPerCycle=0,soldiersPerCycle=0,rocketsPerCycle=0,tanksPerCycle=0
+    const productionCosts={bricks:0,steel:0,energy:0}
+
+    myBuilds.forEach(b => {
+      const bt = BUILDING_TYPES.find(t=>t.id===b.building_type)
+      if(!bt) return
+      if(bt.produces==='bombs')   { bombsPerCycle+=bt.produceAmount;    productionCosts.steel+=150;  productionCosts.energy+=100 }
+      if(bt.produces==='details') { detailsPerCycle+=bt.produceAmount;  productionCosts.bricks+=100; productionCosts.energy+=50  }
+      if(bt.produces==='tax')     { taxPerCycle+=bt.produceAmount }
+      if(bt.produces==='energy')  { energyPerCycle+=bt.produceAmount;   productionCosts.steel+=50;   productionCosts.bricks+=50  }
+      if(bt.produces==='bricks')  { bricksPerCycle+=bt.produceAmount;   productionCosts.steel+=50    }
+      if(bt.produces==='steel')   { steelPerCycle+=bt.produceAmount;    productionCosts.energy+=100; productionCosts.bricks+=100 }
+      if(bt.produces==='soldiers'){ soldiersPerCycle+=bt.produceAmount }
+      if(bt.produces==='rockets') { rocketsPerCycle+=bt.produceAmount  }
+      if(bt.produces==='tanks')   { tanksPerCycle+=bt.produceAmount    }
+    })
+    const highStabCount = myTerrs.filter(t=>(t.stability||0)>=50).length
+    const popPerCycle = parseFloat((highStabCount*0.05).toFixed(4))
+
+    setMyResources({
+      bricks:cp.bricks_reserve||0, steel:cp.steel_reserve||0, energy:cp.energy_reserve||0,
+      bombs:cp.bombs_reserve||0,   details:cp.details_reserve||0, tax:cp.tax_reserve||0,
+      population:cp.population||0, soldiers:cp.soldiers||0, rockets:cp.rockets||0, tanks:cp.tanks||0,
+      bricksPerCycle,steelPerCycle,energyPerCycle,bombsPerCycle,detailsPerCycle,
+      taxPerCycle,popPerCycle,soldiersPerCycle,rocketsPerCycle,tanksPerCycle,productionCosts
+    })
+  }
+  useEffect(() => { updateLocalResources() },[buildings,territories,hexRes,myGP,players])
+
+  const getT  = (col:number,row:number) => territories.find(t=>t.x===col&&t.y===row)
+  const getP  = (id:string) => players.find(p=>p.id===id)
+  const getBs = (col:number,row:number) => buildings.filter(b=>b.hex_x===col&&b.hex_y===row&&b.status==='completed')
+  const getR  = (col:number,row:number) => hexRes.find(r=>r.x===col&&r.y===row)
+  const getTerrain = (col:number,row:number) => terrain.find(t=>t.x===col&&t.y===row)?.terrain || 'plain'
+  const getTanksAt = (col:number,row:number) => mapTanks.filter(t=>t.hex_x===col&&t.hex_y===row)
+  const addLog = (msg:string) => setLogs(prev=>[msg,...prev].slice(0,12))
+
+  const onHex = async (col:number,row:number,e:React.MouseEvent) => {
+    e.stopPropagation()
+    sfx.click()
+    const terr = getT(col,row)
+
+    // Режим стрельбы танка
+    if (tankFireMode && firingTank) {
+      // Только настоящий соседний гекс — у гекса их 6, а не 8.
+      // Раньше проверка была квадратной (dc<=1 && dr<=1) и разрешала
+      // выстрел «через угол» по гексу, который не является соседним.
+      if (areNeighbors(col, row, firingTank.hex_x, firingTank.hex_y)) {
+        const targetTerr = getT(col, row)
+        if (!targetTerr || targetTerr.owner_id === myGP?.id) {
+          sfx.error()
+          alert('Цель должна быть вражеской территорией!')
+          return
+        }
+
+        setTankTarget({ col, row })
+        const fromPos = hexCenter(firingTank.hex_x, firingTank.hex_y)
+        const toPos = hexCenter(col, row)
+        setTankFireAnim({ from: fromPos, to: toPos })
+        sfx.cannon()
+
+        // Через 1 секунду — взрыв и уничтожение зданий
+        setTimeout(async () => {
+          // Перечитываем здания с сервера: за 600 мс гекс мог сменить
+          // владельца, и по старому снимку мы снесли бы СВОИ постройки.
+          const { data: freshB } = await sb.from('buildings')
+            .select('*').eq('hex_x', col).eq('hex_y', row)
+          const { data: freshT } = await sb.from('territories')
+            .select('owner_id').eq('x', col).eq('y', row).maybeSingle()
+          // Если гекс уже наш — стрелять не по чему
+          if (freshT?.owner_id === myGP?.id) {
+            setTankFireAnim(null); setTankFireMode(false); setFiringTank(null)
+            return
+          }
+          for (const b of (freshB || [])) {
+            if (b.owner_id !== myGP?.id) await sb.from('buildings').delete().eq('id', b.id)
+          }
+          // Обновляем стабильность территории (может упасть)
+          await sb.from('territories').update({ stability: 0 }).eq('x', col).eq('y', row)
+          // Показываем взрыв
+          setExplosionCells([{ col, row }])
+          setTimeout(() => setExplosionCells([]), 2000)
+          setTankFireAnim(null)
+          setTankFireMode(false)
+          setFiringTank(null)
+          fetchAll()
+          addLog(`💥 Танк уничтожил укрепления на (${col},${row})`)
+          addEvent('danger', '💥 Танковый выстрел', `Танк уничтожил здания на (${col},${row})`, { col, row })
+        }, 600)
+      } else {
+        sfx.error()
+        alert('Танк может стрелять только по соседнему гексу!')
+      }
+      return
+    }
+
+    if (tankMoveMode && selectedTank) {
+      if (terr && terr.owner_id === myGP?.id) {
+        sb.from('map_tanks').update({hex_x:col,hex_y:row}).eq('id',selectedTank.id).then(()=>{ fetchAll(); addLog(`🛡️ Танк перемещён на (${col},${row})`) })
+        setTankMoveMode(false); setSelectedTank(null)
+      } else { sfx.error(); alert('Танк может двигаться только по своим гексам!') }
+      return
+    }
+
+    if (rocketMode && rocketSrc) {
+      const targetTerr = getT(col,row)
+      if (!targetTerr || targetTerr.owner_id === myGP?.id) { sfx.error(); alert('Выберите территорию врага!'); return }
+      setRocketTarget({col,row})
+      return
+    }
+
+    if (deleteMode && terr) {
+      // Удалять территории может только администратор.
+      // Раньше кнопка была доступна любому игроку, и он мог
+      // снести чужие земли вместе со зданиями.
+      if (!myGP?.is_admin) {
+        sfx.error()
+        alert('❌ Удалять территории может только администратор.')
+        setDeleteMode(false)
+        return
+      }
+      if (!confirm(`Удалить территорию (${col},${row}) вместе со зданиями?`)) return
+
+      // Сначала здания, потом территорию; ошибки проверяем,
+      // иначе лог сообщал бы об удалении, которого не было.
+      const { error: bErr } = await sb.from('buildings').delete().eq('territory_id', terr.id)
+      if (bErr) { sfx.error(); alert('Ошибка удаления зданий: ' + bErr.message); return }
+      const { error: tErr } = await sb.from('territories').delete().eq('id', terr.id)
+      if (tErr) { sfx.error(); alert('Ошибка удаления территории: ' + tErr.message); return }
+
+      await recalculateAllStability()
+      addLog(`🗑 Территория (${col},${row}) удалена`)
+      addEvent('warning', '🗑 Территория удалена', `Территория (${col},${row}) удалена администратором`, { col, row })
+      return
+    }
+
+    if (expandMode && expandId) {
+      if (!terr) {
+        const player = players.find(p=>p.id===expandId)
+        if (!player) return
+        // ── Ограничения расширения ──
+        const check = canCapture(col, row, { expand: true })
+        if (!check.ok) { sfx.error(); alert('❌ ' + check.reason); return }
+        sfx.expand()
+
+        // 1) Списываем деньги и солдата АТОМАРНО.
+        //    Раньше была абсолютная запись из устаревшего снимка —
+        //    два быстрых клика давали 2 территории за 500$ и 1 солдата.
+        const { data: paidExp } = await sb.rpc('spend_my_resources', {
+          d_money: 500, d_soldiers: EXPAND_MIN_SOLDIERS,
+        })
+        if (paidExp !== true) {
+          sfx.error()
+          alert('❌ Недостаточно денег (нужно 500$) или солдат для расширения.')
+          return
+        }
+
+        // 2) Занимаем гекс. Если он уже занят (гонка) — возвращаем ресурсы.
+        const { error: insErr } = await sb.from('territories')
+          .insert([{x:col,y:row,owner_id:expandId,base_income:100,stability:0,has_capital:false}])
+
+        if (insErr) {
+          await sb.rpc('add_my_resources', {
+            d_money: 500, d_soldiers: EXPAND_MIN_SOLDIERS,
+          })
+          sfx.error()
+          alert(insErr.code === '23505'
+            ? '❌ Этот гекс уже занят — выберите другой.'
+            : 'Ошибка: ' + insErr.message)
+          fetchAll()
+          return
+        }
+
+        // Выключаем режим, иначе можно расширяться бесконечно подряд
+        setExpandMode(false); setExpandId(null)
+        const res=getR(col,row)
+        if(res) applyResourceBonus(expandId,res.resource_type,col,row)
+        else fetchAll()
+        recalculateAllStability(); addLog(`🟢 Территория (${col},${row}) захвачена`)
+        addEvent('success', '🟢 Расширение', `Новая территория (${col},${row})`, { col, row })
+      } else if(terr.owner_id===expandId){ setExpandMode(false); setExpandId(null) }
+      return
+    }
+
+    setCtxMenu({col,row,x:e.clientX,y:e.clientY,terr})
+  }
+
+  const ctxDo = (action:string) => {
+    const {col,row,terr} = ctxMenu; setCtxMenu(null)
+    if(action==='info')   { sfx.select(); setInfoModal({col,row,terr,player:terr?getP(terr.owner_id):null}) }
+    if(action==='build')  { if(terr){ if(!myGP||terr.owner_id!==myGP.id){sfx.error();alert('Только на своих территориях!');return}; sfx.select(); setBuildPanel({col,row,terr}) } }
+    if(action==='expand') { if(terr&&terr.owner_id===myGP?.id){sfx.select();setExpandMode(true);setExpandId(terr.owner_id)}else{sfx.error();alert('Только со своей территории!')} }
+    if(action==='create') { sfx.select(); setCreateModal({col,row}) }
+    if(action==='diplo')  { if(terr){sfx.select();setDipModal({col,row,terr,player:getP(terr.owner_id)})} }
+    if(action==='resource'){ setResourceModal({col,row}) }
+    if(action==='capture') { if(terr&&terr.owner_id!==myGP?.id){ sfx.select(); setCapturePanel({col,row,terr,player:getP(terr.owner_id)}) } }
+    if(action==='rocket') {
+      const rocketBuild = getBs(col,row).find(b=>b.building_type==='rocket_launcher')
+      if(rocketBuild){ sfx.select(); setRocketPanel({col,row,building:rocketBuild}) }
+    }
+    if(action==='tank') {
+      // В интерфейсе строится «Стратег. завод» (strategic_factory),
+      // а не устаревший tank_factory — раньше пункт меню не появлялся
+      // никогда, и вся танковая механика была недостижима.
+      const tankBuild = getBs(col,row).find(b =>
+        b.building_type === 'strategic_factory' || b.building_type === 'tank_factory'
+      )
+      if(tankBuild){ sfx.select(); setTankPanel({col,row,building:tankBuild}) }
+    }
+    if(action==='movetank') {
+      const tank = getTanksAt(col,row).find(t=>t.owner_id===myGP?.id)
+      if(tank){ sfx.select(); setSelectedTank(tank); setTankMoveMode(true) }
+    }
+    if(action==='tankfire') {
+      const tank = getTanksAt(col,row).find(t=>t.owner_id===myGP?.id)
+      if(tank){ sfx.select(); setFiringTank(tank); setTankFireMode(true) }
+    }
+    if(action==='demolish') {
+      if(terr && terr.owner_id === myGP?.id) {
+        const myBuildings = getBs(col,row).filter(b=>b.owner_id===myGP?.id)
+        if(myBuildings.length>0){ sfx.select(); setDemolishPanel({col,row,terr,buildings:myBuildings}) }
+      }
+    }
+  }
+
+  const applyResourceBonus = async (playerId:string,type:string,col:number,row:number) => {
+    // Бонус выдаём ТОЛЬКО если месторождение ещё не занято.
+    // Раньше проверки не было: повторный захват того же гекса снова давал
+    // +300 ресурса, а запись шла абсолютным значением из старого снимка.
+    const { data: claimed } = await sb.from('hex_resources')
+      .update({ claimed_by: playerId, is_claimed: true })
+      .eq('x', col).eq('y', row)
+      .is('claimed_by', null)
+      .select()
+
+    if (claimed && claimed.length > 0) {
+      const upd: any = {}
+      if (type === 'bricks') upd.d_bricks = 300
+      if (type === 'steel')  upd.d_steel  = 300
+      if (type === 'energy') upd.d_energy = 300
+      if (Object.keys(upd).length > 0) {
+        await sb.rpc('add_my_resources', { ...upd })
+      }
+    }
+    fetchAll()
+  }
+
+  const doCreate = async () => {
+    if (!myGP || !createModal) return
+    const cp = players.find(p => p.id === myGP.id) || myGP
+
+    if (territories.some(t => t.owner_id === myGP.id)) {
+      sfx.error(); alert('Государство уже основано! Используйте «Расширить» или «Захватить».')
+      setCreateModal(null); return
+    }
+    if ((cp.money || 0) < 500) { sfx.error(); alert('Нужно 500$'); return }
+
+    // Списываем деньги АТОМАРНО — защита от двойного клика
+    const { data: paidCreate } = await sb.rpc('spend_my_resources', {
+      d_money: 500,
+    })
+    if (paidCreate !== true) { sfx.error(); alert('Недостаточно денег! Нужно 500$'); return }
+
+    // Занимаем гекс. Если он уже занят (гонка) — возвращаем деньги.
+    const { error: insertErr } = await sb.from('territories').insert([{
+      x: createModal.col, y: createModal.row, owner_id: myGP.id,
+      base_income: 100, stability: 0, has_capital: true
+    }])
+    if (insertErr) {
+      await sb.rpc('add_my_resources', { d_money: 500 })
+      sfx.error()
+      alert(insertErr.code === '23505'
+        ? '❌ Этот гекс уже занял другой игрок — выберите другой.'
+        : 'Ошибка: ' + insertErr.message)
+      setCreateModal(null); fetchAll(); return
+    }
+
+    const res = getR(createModal.col, createModal.row)
+    if (res) await applyResourceBonus(myGP.id, res.resource_type, createModal.col, createModal.row)
+    sfx.capture(); setCreateModal(null); recalculateAllStability()
+    addLog(`🎉 Государство основано на (${createModal.col},${createModal.row})`)
+  }
+
+  const doBuild = async (bt: typeof BUILDING_TYPES[0]) => {
+    if(!buildPanel) return
+    if(!myGP||buildPanel.terr.owner_id!==myGP.id){ sfx.error(); alert('Только на своих территориях!'); return }
+    const cp = players.find(p=>p.id===myGP.id)||myGP
+    const totalBricks = bt.costBricks * buildCount
+    const totalSteel  = bt.costSteel  * buildCount
+    const totalEnergy = bt.costEnergy * buildCount
+    const totalMoney  = bt.costMoney  * buildCount
+    if((cp.bricks_reserve||0)<totalBricks||(cp.steel_reserve||0)<totalSteel||(cp.energy_reserve||0)<totalEnergy||(cp.money||0)<totalMoney){
+      sfx.error(); alert(`Недостаточно ресурсов для ${buildCount} зданий!`); return
+    }
+    const inserts = Array.from({length:buildCount},()=>({
+      territory_id:buildPanel.terr.id,owner_id:cp.id,building_type:bt.id,
+      name:bt.label,hex_x:buildPanel.col,hex_y:buildPanel.row,
+      income_bonus:bt.income_bonus,status:'completed',
+      construction_cost:bt.costMoney,level:1,created_at:new Date().toISOString(),
+    }))
+
+    // ── ПОРЯДОК ВАЖЕН ──
+    // 1) Сначала атомарно списываем ресурсы. База сама проверит, что их
+    //    хватает, поэтому двойной клик не построит дважды.
+    // 2) Затем строим. Если вставка упадёт — возвращаем ресурсы.
+    // Раньше было наоборот: строили, потом списывали, а при неудаче
+    // здания НЕ удалялись — получались бесплатные постройки.
+    const { data: paid, error: payErr } = await sb.rpc('spend_my_resources', {
+      d_money: totalMoney, d_bricks: totalBricks,
+      d_steel: totalSteel, d_energy: totalEnergy,
+    })
+    if (payErr && /function|does not exist|schema cache/i.test(payErr.message)) {
+      sfx.error()
+      alert('⚠ База не обновлена: запустите supabase-setup-all.sql в Supabase (SQL Editor).')
+      return
+    }
+    if (payErr || paid === false) {
+      sfx.error()
+      alert('❌ Недостаточно ресурсов для постройки — возможно, вы уже потратили их.')
+      fetchAll(); return
+    }
+
+    const { error: buildErr } = await sb.from('buildings').insert(inserts)
+    if (buildErr) {
+      // Возвращаем ресурсы, чтобы игрок не потерял их впустую
+      await sb.rpc('add_my_resources', {
+        d_money: totalMoney, d_bricks: totalBricks,
+        d_steel: totalSteel, d_energy: totalEnergy,
+      })
+      console.error('Build error:', buildErr)
+      sfx.error(); alert('Ошибка постройки: ' + buildErr.message)
+      fetchAll(); return
+    }
+
+    const {data:freshBuildsOnHex} = await sb.from('buildings').select('*').eq('hex_x',buildPanel.col).eq('hex_y',buildPanel.row).eq('status','completed')
+    const freshLocal = freshBuildsOnHex||[]
+    let newStab=0; let hasInfra=false
+    freshLocal.forEach((b:any)=>{ if(INFRA_BUILDING_IDS.has(b.building_type)) hasInfra=true; newStab+=25 })
+    if(hasInfra) newStab=Math.max(newStab,50)
+    newStab=Math.min(newStab,100)
+    await sb.from('territories').update({stability:newStab,infrastructure_modifier:Math.min(2.0,(buildPanel.terr.infrastructure_modifier||1.0)+0.1*buildCount)}).eq('id',buildPanel.terr.id)
+    sfx.build(); setBuildPanel(null); fetchAll()
+    addLog(`🏗️ ×${buildCount} ${bt.label} на (${buildPanel.col},${buildPanel.row}) — стаб.${newStab}%`)
+    addEvent('success', '🏗️ Постройка', `Построено ×${buildCount} ${bt.label} на (${buildPanel.col},${buildPanel.row})`, { col: buildPanel.col, row: buildPanel.row, building: bt.id, count: buildCount })
+  }
+
+  const doCapture = async () => {
+    if(!myGP||!capturePanel) return
+    const {col,row,terr} = capturePanel
+    const cp = players.find(p=>p.id===myGP.id)||myGP
+
+    const fortOnTarget = getBs(col,row).find(b=>b.building_type==='fortification')
+    if(fortOnTarget){ sfx.error(); alert('❌ На этом гексе стоит укрепление! Используйте танк для прорыва.'); setCapturePanel(null); return }
+
+    // ── Ограничения захвата ──
+    const check = canCapture(col,row)
+    if(!check.ok){ sfx.error(); alert('❌ ' + check.reason); return }
+
+    const costMoney    = 800
+    const costSoldiers = CAPTURE_MIN_SOLDIERS
+    if((cp.money||0)<costMoney||(cp.soldiers||0)<costSoldiers){
+      sfx.error(); alert(`Для захвата нужно ${costMoney}$ и ${costSoldiers} солдат.`); return
+    }
+
+    // Захватываем только если гекс всё ещё чужой.
+    // Если за время открытия панели его уже занял кто-то другой —
+    // update не затронет ни одной строки, и мы это заметим.
+    const { data: taken, error: capErr } = await sb.from('territories')
+      .update({ owner_id: myGP.id, stability: 0 })
+      .eq('id', terr.id)
+      .neq('owner_id', myGP.id)     // не свой — иначе захват самого себя
+      .select()
+
+    if (capErr) { sfx.error(); alert('Ошибка захвата: ' + capErr.message); return }
+    if (!taken || taken.length === 0) {
+      sfx.error(); alert('❌ Гекс уже занят или больше не доступен — обновите карту.')
+      setCapturePanel(null); fetchAll(); return
+    }
+
+    // Деньги и солдат списываем только после успешного захвата —
+    // и атомарно, чтобы двойной клик не списал дважды.
+    const { data: paidCap, error: capPayErr } = await sb.rpc('spend_my_resources', {
+      d_money: costMoney, d_soldiers: costSoldiers,
+    })
+    // Проверяем И ошибку, И результат: если функция недоступна или упала,
+    // data === null, и раньше захват проходил БЕСПЛАТНО.
+    if (capPayErr || paidCap !== true) {
+      // Не хватило средств — возвращаем гекс прежнему владельцу
+      sfx.error()
+      alert(capPayErr && /function|schema cache/i.test(capPayErr.message)
+        ? '⚠ База не обновлена: запустите supabase-setup-all.sql'
+        : '❌ Недостаточно денег или солдат для захвата.')
+      await sb.from('territories').update({ owner_id: terr.owner_id }).eq('id', terr.id)
+      setCapturePanel(null); fetchAll(); return
+    }
+    await sb.from('buildings').update({owner_id:myGP.id}).eq('territory_id',terr.id)
+    sfx.capture(); setCapturePanel(null); fetchAll()
+    addLog(`⚔️ Территория (${col},${row}) захвачена!`)
+    addEvent('success', '⚔️ Захват', `Территория (${col},${row}) захвачена у ${capturePanel.player.name}`, { col, row, from: capturePanel.player.id })
+  }
+
+  const launchRocket = async () => {
+    if(!myGP||!rocketTarget||!rocketSrc) return
+
+    // Списываем ракету СРАЗУ и атомарно. Раньше проверка и списание
+    // были разнесены на 1.5 сек — двойной клик давал два удара за одну
+    // ракету, а сама она уходила в минус.
+    const { data: spent, error: spentErr } = await sb.rpc('spend_my_resources', {
+      d_rockets: 1,
+    })
+    // Проверяем ошибку тоже — иначе при сбое ракета улетала бесплатно
+    if (spentErr || spent !== true) {
+      sfx.error()
+      alert(spentErr && /function|schema cache/i.test(spentErr.message)
+        ? '⚠ База не обновлена: запустите supabase-setup-all.sql'
+        : 'Нет готовых ракет!')
+      return
+    }
+
+    const fromHex = hexCenter(rocketSrc.col,rocketSrc.row)
+    const toHex   = hexCenter(rocketTarget.col,rocketTarget.row)
+    setRocketAnim({from:fromHex,to:toHex})
+    sfx.launch()
+    setRocketMode(false)
+
+    setTimeout(async () => {
+      setRocketAnim(null)
+      sfx.explosion()
+      const affected = hexesInRadius(rocketTarget.col,rocketTarget.row,3)
+      setRedFlashCells(affected)
+      setExplosionCells(affected)
+
+      for(const h of affected){
+        const t = getT(h.col,h.row)
+        if(t && t.owner_id!==myGP.id){
+          await sb.from('buildings').delete().eq('territory_id',t.id)
+          await sb.from('territories').update({stability:0}).eq('id',t.id)
+        }
+      }
+      setTimeout(()=>{ setRedFlashCells([]); setExplosionCells([]) },2500)
+      setRocketSrc(null); setRocketTarget(null); fetchAll()
+      addLog(`🚀 Ракетный удар по (${rocketTarget.col},${rocketTarget.row})!`)
+      addEvent('danger', '🚀 Ракетный удар', `Удар по (${rocketTarget.col},${rocketTarget.row})! Поражено ${affected.length} гексов`, { target: rocketTarget, radius: 3 })
+    },1500)
+  }
+
+  const deployTank = async () => {
+    if(!myGP||!tankPanel) return
+
+    // Перечитываем список танков с сервера — иначе двойной клик
+    // обходил лимит (оба вызова видели старое число).
+    const { data: freshTanks } = await sb.from('map_tanks').select('id').eq('owner_id', myGP.id)
+    const myTanksCount = freshTanks?.length || 0
+    if(myTanksCount>=5){ sfx.error(); alert('Максимум 5 танков на карте!'); return }
+
+    // Списываем танк из резерва атомарно
+    const { data: spentTank, error: tankErr } = await sb.rpc('spend_my_resources', {
+      d_tanks: 1,
+    })
+    if (tankErr || spentTank !== true) {
+      sfx.error()
+      alert(tankErr && /function|schema cache/i.test(tankErr.message)
+        ? '⚠ База не обновлена: запустите supabase-setup-all.sql'
+        : 'Нет готовых танков!')
+      return
+    }
+
+    // Если вставка упадёт — возвращаем танк в резерв, чтобы не потерять его
+    const { error: placeErr } = await sb.from('map_tanks')
+      .insert({owner_id:myGP.id,hex_x:tankPanel.col,hex_y:tankPanel.row})
+    if (placeErr) {
+      await sb.rpc('add_my_resources', { d_tanks: 1 })
+      sfx.error(); alert('Не удалось вывести танк: ' + placeErr.message); return
+    }
+    setTankPanel(null); fetchAll(); addLog(`🛡️ Танк выведен на (${tankPanel.col},${tankPanel.row})`)
+    addEvent('info', '🛡️ Танк', `Танк выведен на (${tankPanel.col},${tankPanel.row})`, { col: tankPanel.col, row: tankPanel.row })
+  }
+
+  const doDemolish = async (buildingId: string) => {
+    if(!myGP||!demolishPanel) return
+    const building = demolishPanel.buildings.find((b:any)=>b.id===buildingId)
+    await sb.from('buildings').delete().eq('id',buildingId)
+    const {data:freshBuildsOnHex} = await sb.from('buildings').select('*').eq('hex_x',demolishPanel.col).eq('hex_y',demolishPanel.row).eq('status','completed')
+    const freshLocal = freshBuildsOnHex||[]
+    let newStab=0; let hasInfra=false
+    freshLocal.forEach((b:any)=>{ if(INFRA_BUILDING_IDS.has(b.building_type)) hasInfra=true; newStab+=25 })
+    if(hasInfra) newStab=Math.max(newStab,50)
+    newStab=Math.min(newStab,100)
+    await sb.from('territories').update({stability:newStab}).eq('id',demolishPanel.terr.id)
+    fetchAll(); addLog(`💥 Здание разобрано на (${demolishPanel.col},${demolishPanel.row})`)
+    addEvent('warning', '💥 Разбор', `Здание ${building?.name || ''} разобрано на (${demolishPanel.col},${demolishPanel.row})`, { col: demolishPanel.col, row: demolishPanel.row })
+    if(freshLocal.length<=1) setDemolishPanel(null)
+  }
+
+  const doAddResource = async (type:string) => {
+    if(!resourceModal) return
+    const existing=getR(resourceModal.col,resourceModal.row)
+    if(existing) await sb.from('hex_resources').update({resource_type:type}).eq('id',existing.id)
+    else await sb.from('hex_resources').insert({x:resourceModal.col,y:resourceModal.row,resource_type:type,bonus_percent:15,is_claimed:false,claimed_by:null})
+    setResourceModal(null); fetchAll()
+  }
+
+  const doDiplo = async (type:'alliance'|'trade_war') => {
+    if(!myGP||!dipModal) return
+    await sb.from('diplomacy').upsert([{from_player:myGP.id,to_player:dipModal.player.id,type,status:'pending'}],{onConflict:'from_player,to_player'})
+    await sb.from('notifications').insert([{player_id:dipModal.player.id,notification_type:'info',
+      title:type==='alliance'?'🤝 Предложение союза':'⚔️ Торговая война!',
+      message:type==='alliance'?`${myGP.name} предлагает союз`:`${myGP.name} объявил войну!`,
+      priority:type==='trade_war'?'high':'medium'
+    }])
+    sfx.select(); setDipModal(null); addLog(`📨 Дипломатия: ${type} с ${dipModal.player.name}`)
+    addEvent('info', '🌐 Дипломатия', type === 'alliance' ? `Предложение союза отправлено ${dipModal.player.name}` : `Торговая война объявлена ${dipModal.player.name}`, { with: dipModal.player.id, type })
+  }
+
+  const handleCollectResources = async () => {
+    if(!myGP) return
+    const cp = players.find(p=>p.id===myGP.id) || myGP
+    const tax = Math.floor(cp.tax_reserve || 0)
+
+    // РАНЬШЕ эта кнопка ОБНУЛЯЛА все запасы — игрок терял всё накопленное,
+    // ничего не получая. Теперь она собирает налоги в деньги,
+    // а сырьё (бетон, сталь, энергия, бомбы, детали) остаётся на складе.
+    if (tax <= 0) {
+      sfx.error()
+      alert('Налогов пока нет — сумма собирается со временем.')
+      return
+    }
+
+    // Переводим налоги в деньги АТОМАРНО.
+    // Раньше деньги и обнуление налогов писались абсолютными значениями
+    // из устаревшего снимка — это затирало доход, полученный за это время.
+    const { error: addErr } = await sb.rpc('add_my_resources', {
+      d_money: tax,
+    })
+    if (addErr) { sfx.error(); alert('Не удалось собрать налоги: ' + addErr.message); return }
+
+    // Обнуляем собранный налог
+    const { error: clrErr } = await sb.from('players')
+      .update({ tax_reserve: 0 }).eq('id', myGP.id)
+    if (clrErr) console.error('tax reset:', clrErr)
+
+    // Бухгалтерия: налог — это СОЗДАНИЕ денег (faucet)
+    const sessionId = localStorage.getItem('gameSessionId')
+    if (sessionId) {
+      await sb.rpc('log_my_money', {
+        p_kind: 'faucet', p_source: 'tax', p_amount: tax,
+      })
+    }
+
+    sfx.capture()
+    fetchAll()
+    addLog(`💰 Собраны налоги: +${tax}$`)
+    addEvent('success', '💰 Налоги собраны', `+${tax}$ в казну`, { amount: tax })
+  }
+
+  const sortedPlayers = [...players].sort((a,b)=>((b.bricks_reserve||0)+(b.steel_reserve||0)+(b.energy_reserve||0)+(b.money||0))-((a.bricks_reserve||0)+(a.steel_reserve||0)+(a.energy_reserve||0)+(a.money||0)))
+  const dispPlayer = myGP ? (players.find(p=>p.id===myGP.id)||myGP) : null
+  const mapWidth = COLS * Math.sqrt(3) * SIZE + SIZE * 4
+  const mapHeight = ROWS * SIZE * 1.5 + SIZE * 2
+  const buildCategoryIds = (BUILDING_CATEGORIES as any)[buildTab]?.ids||[]
+  const buildingsForTab  = BUILDING_TYPES.filter(b=>buildCategoryIds.includes(b.id)&&b.id!=='capital')
+
+  // Получить все города для рисования дорог
+  const citiesWithRoads = territories
+    .filter(t => (t.stability || 0) >= 50 && (cityAnimCounts[`${t.x}_${t.y}`] ?? 0) > 0)
+    .map(t => ({...hexCenter(t.x, t.y), col: t.x, row: t.y}))
+    .sort((a, b) => a.col - b.col || a.row - b.row)
+
+  return (
+    <main className="min-h-screen bg-[#0b0e11] text-white" onClick={()=>setCtxMenu(null)}>
+
+      <MapHeader
+        soundOn={soundOn}
+        onToggleSound={() => { setSoundOn(!soundOn); soundEnabled = !soundOn; sfx.click() }}
+        onOpenStats={() => setStatsPanel(true)}
+        onOpenHistory={() => setShowEventLog(true)}
+        onOpenResources={() => setResourcesPanel(true)}
+        dispPlayer={dispPlayer}
+        myResources={myResources}
+        timeLeft={timeLeft}
+        players={players}
+        myGP={myGP}
+        deleteMode={deleteMode}
+        onToggleDelete={() => { setDeleteMode(v => !v); setExpandMode(false); sfx.click() }}
+        expandMode={expandMode}
+        onCancelExpand={() => { setExpandMode(false); setExpandId(null); sfx.click() }}
+        tankMoveMode={tankMoveMode}
+        onCancelTankMove={() => { setTankMoveMode(false); setSelectedTank(null); sfx.click() }}
+        tankFireMode={tankFireMode}
+        onCancelTankFire={() => { setTankFireMode(false); setFiringTank(null); sfx.click() }}
+        rocketMode={rocketMode}
+        onCancelRocket={() => { setRocketMode(false); setRocketSrc(null); setRocketTarget(null); sfx.click() }}
+      />
+
+      {resourcesPanel && (
+        <ResourcesPanel
+          myResources={myResources}
+          bonusSources={bonusSources}
+          dispPlayer={dispPlayer}
+          onClose={() => setResourcesPanel(false)}
+          onCollect={handleCollectResources}
+        />
+      )}
+      {buildPanel && (
+        <BuildPanel
+          buildPanel={buildPanel}
+          dispPlayer={dispPlayer}
+          myResources={myResources}
+          buildCount={buildCount}
+          buildTab={buildTab}
+          buildingsForTab={buildingsForTab}
+          onClose={() => setBuildPanel(null)}
+          onSetBuildCount={setBuildCount}
+          onSetBuildTab={setBuildTab}
+          onBuild={doBuild}
+        />
+      )}
+
+      {statsPanel && (
+        <div className="fixed inset-0 bg-black/50 z-[200] flex justify-center items-center" onClick={()=>setStatsPanel(false)}>
+          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-6 w-full max-w-2xl max-h-[80vh] overflow-y-auto" onClick={e=>e.stopPropagation()}>
+            <div className="flex justify-between items-center mb-4"><h2 className="text-xl font-black text-yellow-500">📊 РЕЙТИНГ</h2><button onClick={()=>setStatsPanel(false)} className="text-zinc-500 hover:text-white text-xl">✕</button></div>
+            <table className="w-full text-sm"><thead className="text-zinc-500 text-[10px] uppercase border-b border-zinc-800"><tr><th className="text-left py-2">Игрок</th><th className="text-right">Терр.</th><th className="text-right">🧱</th><th className="text-right">🔩</th><th className="text-right">⚡</th><th className="text-right">🪖</th><th className="text-right">🚀</th><th className="text-right">👶</th><th className="text-right">💰</th></tr></thead>
+              <tbody>{sortedPlayers.map(p=>{const tc=territories.filter(t=>t.owner_id===p.id).length;return(
+                <tr key={p.id} className="border-b border-zinc-800/50">
+                  <td className="py-2"><div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full flex-shrink-0" style={{backgroundColor:p.color}}/><span className="font-bold">{p.name}</span></div></td>
+                  <td className="text-right text-zinc-400">{tc}</td>
+                  <td className="text-right text-yellow-400">{Math.floor(p.bricks_reserve||0)}</td>
+                  <td className="text-right text-blue-400">{Math.floor(p.steel_reserve||0)}</td>
+                  <td className="text-right text-green-400">{Math.floor(p.energy_reserve||0)}</td>
+                  <td className="text-right text-orange-400">{(p.soldiers||0).toFixed(1)}</td>
+                  <td className="text-right text-red-400">{(p.rockets||0).toFixed(1)}</td>
+                  <td className="text-right text-pink-400">{(p.population||0).toFixed(1)}</td>
+                  <td className="text-right text-emerald-400">{Math.floor(p.money||0)}</td>
+                </tr>
+              )})}</tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      <div className="max-w-[1600px] mx-auto p-3">
+
+        <div className={`rounded-xl p-2.5 mb-3 border text-xs font-medium transition-all ${
+          deleteMode?'bg-red-900/20 border-red-500/30 text-red-400':
+          tankMoveMode?'bg-yellow-900/20 border-yellow-500/30 text-yellow-300':
+          tankFireMode?'bg-red-900/20 border-red-500/30 text-red-300':
+          rocketMode?'bg-red-900/20 border-red-500/30 text-red-300':
+          expandMode?'bg-green-900/20 border-green-500/30 text-green-400':
+          'bg-yellow-500/10 border-yellow-500/20 text-yellow-400'
+        }`}>
+          {deleteMode?'🗑 Режим удаления (клик удаляет гекс)':
+           tankMoveMode?'🛡️ Выберите гекс для перемещения танка (только свои)':
+           tankFireMode?'🔥 Кликните на вражеский гекс (соседний), чтобы выстрелить из танка':
+           rocketMode?rocketTarget?`🚀 Цель выбрана (${rocketTarget.col},${rocketTarget.row}) — нажмите ЗАПУСТИТЬ`:'🚀 Кликните на вражеский гекс для выбора цели':
+           expandMode?'🟢 Расширение (500$). Клик на своей территории — выход.':
+           '💡 Клик по соте → меню'}
+        </div>
+
+        {/* Контейнер карты с идеальным центрированием через Flexbox */}
+        <div 
+          ref={mapContainerRef}
+          className="bg-[#12161c] border border-zinc-800 rounded-2xl p-3 overflow-auto relative flex items-center justify-center"
+          style={{ height: 'auto', width: '100%', paddingTop: '100px' }}
+        >
+          <svg
+            width={mapWidth}
+            height={mapHeight}
+            style={{
+              display: 'block',
+              flexShrink: 0
+            }}
+            onClick={e=>e.stopPropagation()}
+          >
+            <defs>
+              <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+                <feGaussianBlur stdDeviation="4" result="coloredBlur"/>
+                <feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge>
+              </filter>
+            </defs>
+            
+            <CityRoads cities={citiesWithRoads} />
+            
+            {Array.from({length:ROWS},(_,row)=>Array.from({length:COLS},(_,col)=>{
+              const {x,y}=hexCenter(col,row)
+              const terr=getT(col,row); const pl=terr?getP(terr.owner_id):null
+              const bs=getBs(col,row); const res=getR(col,row)
+              const terrainType = getTerrain(col,row)
+              const expanding=expandMode&&terr?.owner_id===expandId
+              const selected=ctxMenu?.col===col&&ctxMenu?.row===row
+              const stability=terr?.stability||0
+              const cityCount=cityAnimCounts[`${col}_${row}`]??0
+              const showCity=terr&&stability>=50&&cityCount>0
+              const isRedFlash=redFlashCells.some(c=>c.col===col&&c.row===row)
+              const isRocketTarget=rocketTarget?.col===col&&rocketTarget?.row===row
+              const hasFort=bs.some(b=>b.building_type==='fortification')
+              const tanksHere=getTanksAt(col,row)
+              const seed=col*1000+row
+              const isExplosion=explosionCells.some(c=>c.col===col&&c.row===row)
+
+              // Определяем цвет фона гекса
+              let fillColor = '#1e2329' // равнина
+              if (!terr) {
+                if (terrainType === 'mountain') fillColor = '#414140'
+                else if (terrainType === 'forest') fillColor = '#001d00'
+              } else {
+                fillColor = pl?.color || '#1e2329'
+              }
+              if (isRedFlash) fillColor = '#7f1d1d'
+
+              return(
+                <g key={`${col}-${row}`} onClick={e=>onHex(col,row,e)} className="cursor-pointer">
+                  <polygon
+                    points={hexPoints(x,y)}
+                    fill={fillColor}
+                    stroke={selected?'#fbbf24':isRocketTarget?'#ef4444':expanding?'#22c55e':deleteMode&&terr?'#ef4444':'#09090b'}
+                    strokeWidth={selected||expanding||isRocketTarget?3:1}
+                    opacity={!terr?0.6:1}
+                    className="transition-all hover:brightness-125"
+                    style={{filter:selected?'url(#glow)':'none'}}
+                  />
+
+                  {/* Микро-сетка: 19 маленьких гексов внутри одного.
+                      Чисто визуальный слой — логика работает с большим гексом.
+                      В будущем пригодится для рек и микро-рельефа. */}
+                  <MicroHexGrid cx={x} cy={y} stroke="rgba(255,255,255,0.09)" strokeWidth={0.5} />
+                  
+                  {showCity&&<CityBuildings x={x} y={y-5} seed={seed} count={cityCount}/>}
+                  
+                  {hasFort&&(
+                    <g style={{pointerEvents:'none',userSelect:'none'}}>
+                      <rect x={x-12} y={y-8} width={24} height={14} rx={2} fill="#92400e" opacity={0.9}/>
+                      <rect x={x-14} y={y-12} width={6} height={8} rx={1} fill="#78350f" opacity={0.95}/>
+                      <rect x={x+8}  y={y-12} width={6} height={8} rx={1} fill="#78350f" opacity={0.95}/>
+                      <rect x={x-4}  y={y-11} width={8} height={3} fill="#fbbf24" opacity={0.4}/>
+                    </g>
+                  )}
+                  {res&&!terr&&<text x={x} y={y+7} textAnchor="middle" fontSize="18" style={{userSelect:'none',pointerEvents:'none'}}>{RESOURCE_ICONS[res.resource_type]||'✨'}</text>}
+                  {res&&terr&&<text x={x+13} y={y-12} textAnchor="middle" fontSize="13" style={{userSelect:'none',pointerEvents:'none'}}>{RESOURCE_ICONS[res.resource_type]||'✨'}</text>}
+                  {terr?.has_capital&&bs.length===0&&<text x={x} y={y+7} textAnchor="middle" fontSize="16" fill="gold" style={{userSelect:'none',pointerEvents:'none'}}>⭐</text>}
+                  {bs.filter(b=>b.building_type!=='fortification').slice(0,3).map((b,bi)=>{
+                    const bt=BUILDING_TYPES.find(t=>t.id===b.building_type); if(!bt) return null
+                    const offsets=[{dx:0,dy:-22},{dx:-12,dy:-25},{dx:12,dy:-25}]; const o=offsets[bi]||offsets[0]
+                    return <text key={b.id} x={x+o.dx} y={y+7+o.dy} textAnchor="middle" fontSize="14" fill="white" style={{userSelect:'none',pointerEvents:'none'}}>{bt.icon}</text>
+                  })}
+                  {tanksHere.map((tank,ti)=>{
+                    const owner=getP(tank.owner_id); const col2=owner?.color||'#22c55e'
+                    return <TankIcon key={tank.id} x={x+(ti-tanksHere.length/2)*10} y={y-20} color={col2}/>
+                  })}
+                  {terr&&stability>0&&(
+                    <text x={x} y={y-27} textAnchor="middle" fontSize="8" fill={stability>=50?'#86efac':'#ffd966'} fontWeight="bold" style={{userSelect:'none',pointerEvents:'none'}}>{stability}%</text>
+                  )}
+                  {isExplosion&&<ExplosionEffect x={x} y={y} onDone={()=>{}}/>}
+                </g>
+              )
+            }))}
+            {rocketAnim&&<RocketAnimation from={rocketAnim.from} to={rocketAnim.to} onDone={()=>setRocketAnim(null)}/>}
+            {tankFireAnim&&<TankShellAnimation from={tankFireAnim.from} to={tankFireAnim.to} onDone={()=>setTankFireAnim(null)}/>}
+          </svg>
+
+          {rocketMode&&rocketTarget&&(
+            <div className="absolute bottom-6 right-6 flex gap-3">
+              <button onClick={()=>{setRocketTarget(null)}} className="bg-zinc-700 text-white px-5 py-3 rounded-xl font-black text-sm">Отмена цели</button>
+              <button onClick={launchRocket} className="bg-red-600 hover:bg-red-500 text-white px-6 py-3 rounded-xl font-black text-sm animate-pulse">🚀 ЗАПУСТИТЬ!</button>
+            </div>
+          )}
+
+          {ctxMenu&&(
+            <div className="fixed z-[999] bg-[#12161c] border border-zinc-700 rounded-2xl shadow-2xl p-1.5 min-w-[190px] animate-in zoom-in-95 duration-100"
+              style={{left:Math.min(ctxMenu.x,window.innerWidth-220),top:Math.min(ctxMenu.y-20,window.innerHeight-450)}}
+              onClick={e=>e.stopPropagation()}>
+              {([
+                {a:'info',    icon:'ℹ️',  label:'Информация',    cls:'text-white',    always:true},
+                {a:'build',   icon:'🏗️', label:'Построить',     cls:'text-yellow-400',always:false,needTerr:true,needOwn:true},
+                {a:'demolish',icon:'💥',  label:'Разобрать',     cls:'text-orange-400',always:false,needTerr:true,needOwn:true,needBuilding:true},
+                {a:'expand',  icon:'🟢',  label:'Расширить',     cls:'text-green-400', always:false,needTerr:true,needOwn:true},
+                {a:'create',  icon:'➕',  label:'Создать гос.',  cls:'text-yellow-400',always:false,needTerr:false,needEmpty:true,needNoSettlement:true},
+                {a:'diplo',   icon:'🌐',  label:'Дипломатия',    cls:'text-blue-400',  always:false,needTerr:true,needOther:true},
+                {a:'capture', icon:'⚔️', label:'Захватить',     cls:'text-red-400',   always:false,needTerr:true,needOther:true},
+                {a:'rocket',  icon:'🚀',  label:'Ракетная уст.', cls:'text-orange-400',always:false,needTerr:true,needOwn:true,needBuildingType:'rocket_launcher'},
+                {a:'tank',    icon:'🛡️',  label:'Завод танков',  cls:'text-cyan-400',  always:false,needTerr:true,needOwn:true,needBuildingType:'tank_factory'},
+                {a:'movetank',icon:'➡️',  label:'Двигать танк',  cls:'text-yellow-300',always:false,needTerr:true,needOwn:true,needTank:true},
+                {a:'tankfire',icon:'🔥',  label:'Стрелять из танка', cls:'text-red-400',always:false,needTerr:true,needOwn:true,needTank:true},
+                ...(myGP?.is_admin?[{a:'resource',icon:'🛢️',label:'Ресурс (adm)',cls:'text-zinc-500',always:true}]:[]),
+              ] as any[]).filter((item:any)=>{
+                if(item.always) return true
+                if(item.needEmpty&&!ctxMenu.terr){
+  if(item.needNoSettlement && territories.some(t=>t.owner_id===myGP?.id)) return false
+  return true
+}
+                if(item.needTerr&&ctxMenu.terr){
+                  const isOwn=ctxMenu.terr.owner_id===myGP?.id
+                  if(item.needOwn&&!isOwn) return false
+                  if(item.needOther&&isOwn) return false
+                  if(item.needBuilding&&getBs(ctxMenu.col,ctxMenu.row).filter(b=>b.owner_id===myGP?.id).length===0) return false
+                  if(item.needBuildingType&&!getBs(ctxMenu.col,ctxMenu.row).some((b:any)=>b.building_type===item.needBuildingType)) return false
+                  if(item.needTank&&!getTanksAt(ctxMenu.col,ctxMenu.row).some((t:any)=>t.owner_id===myGP?.id)) return false
+                  return true
+                }
+                return false
+              }).map((item:any)=>(
+                <button key={item.a} onClick={()=>ctxDo(item.a)} className={`w-full text-left px-4 py-2.5 rounded-xl hover:bg-zinc-800 text-sm font-bold transition-all flex items-center gap-2 ${item.cls}`}>
+                  {item.icon} {item.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="mt-3 bg-[#12161c] border border-zinc-800 rounded-2xl p-2 text-[10px] text-zinc-500 overflow-x-auto whitespace-nowrap">
+          <span className="font-bold uppercase mr-2">📋 События:</span>
+          {logs.map((log,i)=><span key={i} className="mr-3 opacity-70">{log}</span>)}
+          {logs.length===0&&<span className="opacity-40">Пока тихо...</span>}
+        </div>
+      </div>
+
+      {rocketPanel&&(
+        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[200]" onClick={()=>setRocketPanel(null)}>
+          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl animate-in zoom-in-95" onClick={e=>e.stopPropagation()}>
+            <h2 className="text-xl font-black text-white mb-2">🚀 Ракетная установка</h2>
+            <p className="text-zinc-500 text-sm mb-4">Позиция ({rocketPanel.col},{rocketPanel.row})</p>
+            <div className="bg-red-900/20 border border-red-800/40 rounded-xl p-4 mb-6">
+              <p className="text-red-300 font-bold text-sm">Командир, у нас готово <span className="text-red-400 font-black text-lg">{Math.floor(myResources.rockets)}</span> ракет.</p>
+              <p className="text-zinc-400 text-xs mt-1">Мы можем нанести удар по территории врага. Радиус поражения — 3 гекса во все стороны (считая цель).</p>
+            </div>
+            {Math.floor(myResources.rockets)>0?(
+              <button onClick={()=>{ setRocketPanel(null); setRocketMode(true); setRocketSrc({col:rocketPanel.col,row:rocketPanel.row}) }} className="w-full bg-red-600 hover:bg-red-500 text-white py-4 rounded-xl font-black text-sm mb-3 transition-all">⚔️ ВЫБРАТЬ ЦЕЛЬ</button>
+            ):(
+              <div className="text-center py-3 text-zinc-500 text-sm mb-3">Нет готовых ракет (нужно ≥1.00)</div>
+            )}
+            <button onClick={()=>setRocketPanel(null)} className="w-full bg-zinc-800 border border-zinc-700 py-3 rounded-xl font-bold text-sm">Отмена</button>
+          </div>
+        </div>
+      )}
+
+      {tankPanel&&(
+        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[200]" onClick={()=>setTankPanel(null)}>
+          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl animate-in zoom-in-95" onClick={e=>e.stopPropagation()}>
+            <h2 className="text-xl font-black text-white mb-2">🛡️ Завод танков</h2>
+            <p className="text-zinc-500 text-sm mb-4">Позиция ({tankPanel.col},{tankPanel.row})</p>
+            <div className="bg-cyan-900/20 border border-cyan-800/40 rounded-xl p-4 mb-3">
+              <p className="text-cyan-300 font-bold text-sm">Танков в резерве: <span className="text-cyan-400 font-black text-lg">{myResources.tanks.toFixed(2)}</span></p>
+              <p className="text-zinc-400 text-xs mt-1">На карте: {mapTanks.filter(t=>t.owner_id===myGP?.id).length}/5 танков</p>
+            </div>
+            {myResources.tanks>=1&&mapTanks.filter(t=>t.owner_id===myGP?.id).length<5?(
+              <button onClick={deployTank} className="w-full bg-cyan-700 hover:bg-cyan-600 text-white py-4 rounded-xl font-black text-sm mb-3 transition-all">🛡️ ВЫВЕСТИ ТАНК НА ПОЛЕ</button>
+            ):(
+              <div className="text-center py-3 text-zinc-500 text-sm mb-3">{mapTanks.filter(t=>t.owner_id===myGP?.id).length>=5?'Достигнут лимит (5 танков)':'Нет готовых танков (нужно ≥1.00)'}</div>
+            )}
+            <button onClick={()=>setTankPanel(null)} className="w-full bg-zinc-800 border border-zinc-700 py-3 rounded-xl font-bold text-sm">Закрыть</button>
+          </div>
+        </div>
+      )}
+
+      {demolishPanel&&(
+        <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[200]" onClick={()=>setDemolishPanel(null)}>
+          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-md w-full mx-4 shadow-2xl animate-in zoom-in-95" onClick={e=>e.stopPropagation()}>
+            <h2 className="text-xl font-black text-orange-400 mb-2">💥 Разобрать постройку</h2>
+            <p className="text-zinc-500 text-sm mb-4">Гекс ({demolishPanel.col},{demolishPanel.row})</p>
+            <div className="bg-orange-900/20 border border-orange-700/40 rounded-xl p-3 mb-4 text-xs text-orange-300">
+              ⚠️ Здания будут разобраны БЕЗ возврата ресурсов и денег
+            </div>
+            <div className="space-y-2 mb-4 max-h-60 overflow-y-auto">
+              {demolishPanel.buildings.map((b:any)=>{
+                const bt = BUILDING_TYPES.find(t=>t.id===b.building_type)
+                return(
+                  <button key={b.id} onClick={()=>doDemolish(b.id)}
+                    className="w-full p-3 rounded-xl bg-zinc-900 hover:bg-red-900/50 border border-zinc-700 hover:border-red-600 text-left transition-all">
+                    <div className="flex items-center gap-3">
+                      <span className="text-2xl">{bt?.icon}</span>
+                      <div className="flex-1">
+                        <p className="font-bold text-white text-sm">{bt?.label}</p>
+                        <p className="text-xs text-zinc-500">Кликните для разбора</p>
+                      </div>
+                      <span className="text-red-400 text-xl">🗑</span>
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+            <button onClick={()=>setDemolishPanel(null)} className="w-full bg-zinc-800 border border-zinc-700 py-3 rounded-xl font-bold text-sm">Отмена</button>
+          </div>
+        </div>
+      )}
+
+      {capturePanel && (
+        <CapturePanel
+          capturePanel={capturePanel}
+          onCapture={doCapture}
+          onClose={() => setCapturePanel(null)}
+        />
+      )}
+
+      <CreateModal
+        createModal={createModal}
+        myGP={myGP}
+        onCreate={doCreate}
+        onClose={() => setCreateModal(null)}
+      />
+
+      {infoModal && (
+        <InfoModal
+          infoModal={infoModal}
+          getBs={getBs}
+          getR={getR}
+          onClose={() => setInfoModal(null)}
+        />
+      )}
+
+      {dipModal && (
+        <DipModal
+          dipModal={dipModal}
+          territories={territories}
+          onDiplo={doDiplo}
+          onClose={() => setDipModal(null)}
+        />
+      )}
+
+      {resourceModal && (
+        <ResourceModal
+          resourceModal={resourceModal}
+          getR={getR}
+          onAddResource={doAddResource}
+          onDeleteResource={async () => {
+            const r = getR(resourceModal.col, resourceModal.row)
+            if (r) await sb.from('hex_resources').delete().eq('id', r.id)
+            setResourceModal(null); fetchAll()
+          }}
+          onClose={() => setResourceModal(null)}
+        />
+      )}
+
+      {showEventLog && (
+        <EventLog events={events} onClose={() => setShowEventLog(false)} />
+      )}
+
+      <FloatingChat />
+    </main>
+  )
+}
