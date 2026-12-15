@@ -705,9 +705,27 @@ export default function MapPage() {
         // Раньше это были отдельные шаги с «возвратом ресурсов» при ошибке —
         // а возврат клиент мог запросить и без ошибки. Теперь при неудаче
         // транзакция откатывается целиком: списывать и возвращать нечего.
-        const { data: claimRes, error: claimErr } = await sb.rpc('claim_territory', {
-          p_x: col, p_y: row, p_capital: false, p_soldiers: EXPAND_MIN_SOLDIERS,
-        })
+
+// Получаем ID текущего игрока из сохранённой игровой сессии.
+const playerId = localStorage.getItem('mapPlayerId')
+
+// Без ID игрока нельзя выполнять серверную операцию.
+if (!playerId) {
+  sfx.error()
+  alert('Не найден ID вашего государства. Вернитесь в лобби и войдите в комнату заново.')
+  return
+}
+
+// Одна серверная операция:
+// проверка владельца, списание ресурсов и занятие территории.
+const { data: claimRes, error: claimErr } = await sb.rpc('claim_territory', {
+  p_player_id: playerId,
+  p_x: col,
+  p_y: row,
+  p_capital: false,
+  p_soldiers: EXPAND_MIN_SOLDIERS,
+})
+
         if (claimErr) {
           sfx.error()
           alert('Ошибка расширения: ' + claimErr.message)
@@ -797,9 +815,26 @@ export default function MapPage() {
     // ОДНА серверная операция: списание 500$ + основание государства.
     // Раньше при ошибке клиент просил вернуть деньги через add_my_resources —
     // то есть мог попросить возврат и без ошибки.
-    const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
-      p_x: createModal.col, p_y: createModal.row, p_capital: true, p_soldiers: 0,
-    })
+
+// Получаем ID игрока, который основывает государство.
+const playerId = localStorage.getItem('mapPlayerId')
+
+if (!playerId) {
+  sfx.error()
+  alert('Не найден ID вашего государства. Вернитесь в лобби и войдите в комнату заново.')
+  return
+}
+
+// Сервер самостоятельно проверит владельца,
+// доступность гекса и спишет стоимость основания.
+const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
+  p_player_id: playerId,
+  p_x: createModal.col,
+  p_y: createModal.row,
+  p_capital: true,
+  p_soldiers: 0,
+})
+
     if (foundErr) {
       sfx.error(); alert('Ошибка основания: ' + foundErr.message)
       setCreateModal(null); fetchAll(); return
