@@ -10,8 +10,8 @@ interface Props {
 export function DipModal({ dipModal, territories, onDiplo, onClose }: Props) {
   if (!dipModal) return null
   return (
-    <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[200]">
-      <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl animate-in zoom-in-95">
+    <div className="fixed inset-0 bg-black/80 nexus-backdrop flex items-center justify-center z-[200]">
+      <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl nexus-fade-up-95 nexus-fade-up">
         <h2 className="text-xl font-black text-white mb-4">🌐 Дипломатия</h2>
         <div className="flex items-center gap-3 mb-6">
           {dipModal.player && <div className="w-8 h-8 rounded-full border-2 border-white/20" style={{ backgroundColor: dipModal.player.color }} />}

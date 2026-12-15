@@ -4,14 +4,21 @@ interface Props {
   myResources: any
   bonusSources: any
   dispPlayer: any
+  /** Сколько предприятий у игрока — они потребляют детали */
+  businessCount?: number
   onClose: () => void
   onCollect: () => void
 }
 
-export function ResourcesPanel({ myResources, bonusSources, dispPlayer, onClose, onCollect }: Props) {
+export function ResourcesPanel({ myResources, bonusSources, dispPlayer, businessCount = 0, onClose, onCollect }: Props) {
+  // Малый бизнес требует 2 детали за тик. Если их не хватает —
+  // доход падает, и игрок должен увидеть причину.
+  const detailsNeed = businessCount * 2
+  const detailsHave = myResources.detailsPerCycle || 0
+  const starving = businessCount > 0 && detailsHave < detailsNeed
   return (
-    <div className="fixed inset-0 bg-black/50 z-[200] flex justify-end" onClick={onClose}>
-      <div className="w-96 bg-[#12161c] border-l border-zinc-800 h-full overflow-y-auto p-6 animate-in slide-in-from-right" onClick={e => e.stopPropagation()}>
+    <div className="fixed inset-0 bg-black/50 nexus-backdrop z-[200] flex justify-end" onClick={onClose}>
+      <div className="w-96 bg-[#12161c] border-l border-zinc-800 h-full overflow-y-auto p-6 nexus-slide-in" onClick={e => e.stopPropagation()}>
         <div className="flex justify-between items-center mb-6">
           <h2 className="text-xl font-black text-yellow-500">📦 МОИ РЕСУРСЫ</h2>
           <button onClick={onClose} className="text-zinc-500 hover:text-white text-xl">✕</button>
@@ -34,6 +41,20 @@ export function ResourcesPanel({ myResources, bonusSources, dispPlayer, onClose,
         ))}
 
         <h3 className="text-[10px] text-zinc-500 font-black uppercase mb-3 mt-4">🏭 ПРОИЗВОДСТВО</h3>
+
+        {/* Предупреждение: предприятиям не хватает деталей */}
+        {starving && (
+          <div className="bg-amber-900/20 border border-amber-700/40 rounded-xl p-3 mb-3">
+            <p className="text-[11px] text-amber-300 font-bold">
+              ⚠️ Предприятиям не хватает деталей
+            </p>
+            <p className="text-[10px] text-amber-400/80 mt-1">
+              Нужно {detailsNeed} ⚙️/мин, производится {detailsHave.toFixed(1)}.
+              Постройте завод деталей или купите их у другого игрока.
+            </p>
+          </div>
+        )}
+
         {[
           { icon: '💣',  label: 'Бомбы',  val: myResources.bombs,   per: myResources.bombsPerCycle,   color: 'text-red-400'  },
           { icon: '⚙️', label: 'Детали', val: myResources.details, per: myResources.detailsPerCycle, color: 'text-gray-300' },

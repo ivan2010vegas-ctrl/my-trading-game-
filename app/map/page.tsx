@@ -22,7 +22,7 @@ import { DipModal } from './components/DipModal'
 import { ResourceModal } from './components/ResourceModal'
 import { CapturePanel } from './components/CapturePanel'
 import { CreateModal } from './components/CreateModal'
-import { MicroHexGrid } from './components/MicroHexGrid'
+import { MicroHexGrid, MicroHexDefs } from './components/MicroHexGrid'
 
 const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!)
 
@@ -220,13 +220,16 @@ export default function MapPage() {
       return
     }
 
-    // Списываем ресурсы
-    await sb.from('players').update({
-      bricks_reserve: (cp.bricks_reserve || 0) - upgradeCost.bricks,
-      steel_reserve: (cp.steel_reserve || 0) - upgradeCost.steel,
-      energy_reserve: (cp.energy_reserve || 0) - upgradeCost.energy,
-      money: (cp.money || 0) - upgradeCost.money,
-    }).eq('id', myGP.id)
+    // Списываем ресурсы АТОМАРНО (прямая запись теперь запрещена базой)
+    const { data: paidUp } = await sb.rpc('spend_my_resources', {
+      d_money: upgradeCost.money,
+      d_bricks: upgradeCost.bricks,
+      d_steel: upgradeCost.steel,
+      d_energy: upgradeCost.energy,
+    })
+    if (paidUp !== true) {
+      sfx.error(); alert('Недостаточно ресурсов для улучшения!'); return
+    }
 
     // Повышаем уровень здания
     const newLevel = currentLevel + 1
@@ -299,72 +302,17 @@ export default function MapPage() {
 
   // Генерация ландшафта (горы, лес)
   const generateTerrain = async () => {
-    const centers: { col: number; row: number; type: string }[] = []
-    const numCenters = 8 + Math.floor(Math.random() * 5) // 8–12 центров
-    for (let i = 0; i < numCenters; i++) {
-      const type = Math.random() < 0.4 ? 'mountain' : 'forest' // 40% гор, 60% леса
-      const col = Math.floor(Math.random() * COLS)
-      const row = Math.floor(Math.random() * ROWS)
-      centers.push({ col, row, type })
-    }
-
-    const terrainMap: string[][] = Array(ROWS)
-      .fill(0)
-      .map(() => Array(COLS).fill('plain'))
-
-    for (let row = 0; row < ROWS; row++) {
-      for (let col = 0; col < COLS; col++) {
-        let minDist = Infinity
-        let bestType = 'plain'
-        for (const c of centers) {
-          // приблизительное гексагональное расстояние (можно улучшить)
-          const dist = Math.abs(col - c.col) + Math.abs(row - c.row)
-          if (dist < minDist) {
-            minDist = dist
-            bestType = c.type
-          }
-        }
-        if (minDist < 5) {
-          terrainMap[row][col] = bestType
-        }
-      }
-    }
-
-    const terrainData = []
-    for (let row = 0; row < ROWS; row++) {
-      for (let col = 0; col < COLS; col++) {
-        // Колонка в базе называется terrain (не type) — иначе insert
-        // падал и карта оставалась без гор и леса.
-        terrainData.push({ x: col, y: row, terrain: terrainMap[row][col] })
-      }
-    }
-
-    const { error } = await sb.from('map_terrain').insert(terrainData)
-    // 23505 = рельеф уже создан другим игроком (уникальность по x,y).
-    // Это не ошибка — просто перечитываем карту.
-    if (error && error.code !== '23505') console.error('Terrain generation error:', error)
-    else fetchAll()
+    // Карта создаётся СЕРВЕРОМ при создании комнаты (триггер trg_session_map).
+    // Клиент только просит дорисовать, если карты почему-то нет.
+    // Раньше клиент генерировал карту сам — теперь это создало бы
+    // общую карту для всех комнат, чего быть не должно.
+    const sid = localStorage.getItem('gameSessionId')
+    if (!sid) { console.warn('Нет активной комнаты — карта не создаётся'); return }
+    const { error: rpcErr } = await sb.rpc('init_session_map', { p_session: sid })
+    if (rpcErr) console.warn('Карта комнаты не инициализирована:', rpcErr.message)
+    fetchAll()
   }
 
-  const generateRandomResources = async () => {
-    const { count, error: cErr } = await sb.from('hex_resources').select('*',{count:'exact',head:true})
-    // Если чтение не удалось — не генерируем, иначе создадим дубли
-    if (cErr) { console.error('Resources count error:', cErr); return }
-    if (count && count > 0) return
-    const positions = new Set<string>()
-    while (positions.size < 12) {
-      positions.add(`${Math.floor(Math.random()*COLS)},${Math.floor(Math.random()*ROWS)}`)
-    }
-    const resources = Array.from(positions).map((pos:string) => {
-      const [col,row] = pos.split(',').map(Number)
-      const type = RESOURCE_TYPES[Math.floor(Math.random()*RESOURCE_TYPES.length)]
-      return { x:col,y:row,resource_type:type,bonus_percent:15,is_claimed:false,claimed_by:null }
-    })
-    const { error } = await sb.from('hex_resources').insert(resources)
-    // 23505 = часть гексов уже занята другим игроком — это нормально
-    if (error && error.code !== '23505') console.error('Generate error:',error)
-    else fetchAll()
-  }
 
   const fetchAll = async () => {
     const [{ data:t },{ data:p },{ data:b },{ data:hr },{ data:dip },{ data:mt },{ data:terrData }] = await Promise.all([
@@ -379,7 +327,7 @@ export default function MapPage() {
     if (t) setTerritories(t)
     if (p) { setPlayers(p); setMyGP((prev:any) => prev ? p.find((pl:any)=>pl.id===prev.id)||prev : null) }
     if (b) setBuildings(b)
-    if (hr) { setHexRes(hr); if(hr.length===0) await generateRandomResources() }
+    if (hr) setHexRes(hr)
     if (dip) setDiplomacy(dip)
     if (mt) setMapTanks(mt)
     if (terrData) {
@@ -579,75 +527,6 @@ export default function MapPage() {
     await Promise.all(updates); fetchAll()
   }
 
-  const produceResources = async () => {
-    const savedId = localStorage.getItem('mapPlayerId')
-    if (!savedId) return
-    const [{ data:fp },{ data:ft },{ data:fb },{ data:fr }] = await Promise.all([
-      sb.from('players').select('*').eq('id',savedId).single(),
-      sb.from('territories').select('*').eq('owner_id',savedId),
-      sb.from('buildings').select('*').eq('owner_id',savedId).eq('status','completed'),
-      sb.from('hex_resources').select('*'),
-    ])
-    if (!fp || !ft) return
-    
-
-    let brickBonus=0,steelBonus=0,energyBonus=0,energyExtra=0
-    ft.forEach((terr:any) => {
-      const res = fr?.find((r:any)=>r.x===terr.x&&r.y===terr.y)
-      if (res) {
-        if(res.resource_type==='bricks') brickBonus+=0.15
-        if(res.resource_type==='steel')  steelBonus+=0.15
-        if(res.resource_type==='energy') { energyBonus+=0.15; energyExtra+=40 }
-      }
-    })
-    let bricksPerCycle=Math.floor(100*(1+brickBonus))
-    let steelPerCycle =Math.floor(80*(1+steelBonus))
-    let energyPerCycle=Math.floor(60*(1+energyBonus)+energyExtra)
-    let bombsPerCycle=0,detailsPerCycle=0,taxPerCycle=0,soldiersPerCycle=0,rocketsPerCycle=0,tanksPerCycle=0
-
-    fb?.forEach((b:any) => {
-      const bt = BUILDING_TYPES.find(t=>t.id===b.building_type)
-      if (!bt) return
-      if(bt.produces==='bombs')    bombsPerCycle    += bt.produceAmount
-      if(bt.produces==='details')  detailsPerCycle  += bt.produceAmount
-      if(bt.produces==='tax')      taxPerCycle      += bt.produceAmount
-      if(bt.produces==='energy')   energyPerCycle   += bt.produceAmount
-      if(bt.produces==='bricks')   bricksPerCycle   += bt.produceAmount
-      if(bt.produces==='steel')    steelPerCycle    += bt.produceAmount
-      if(bt.produces==='soldiers') soldiersPerCycle += bt.produceAmount
-      if(bt.produces==='rockets')  rocketsPerCycle  += bt.produceAmount
-      if(bt.produces==='tanks')    tanksPerCycle    += bt.produceAmount
-    })
-
-    const highStabCount = ft.filter((t:any)=>(t.stability||0)>=50).length
-    const popGain = parseFloat((highStabCount*0.05).toFixed(4))
-
-    // Прибавление делает база одной командой (RPC). Раньше код
-    // писал абсолютные значения из старого снимка — и любая
-    // трата игрока за эту секунду терялась (или создавались лишние деньги).
-    const { error } = await sb.rpc('add_my_resources', {
-      d_money:    0,
-      d_bricks:   bricksPerCycle,
-      d_steel:    steelPerCycle,
-      d_energy:   energyPerCycle,
-      d_bombs:    bombsPerCycle,
-      d_details:  detailsPerCycle,
-      d_tax:      taxPerCycle,
-      d_pop:      popGain,
-      d_soldiers: soldiersPerCycle,
-      d_rockets:  rocketsPerCycle,
-      d_tanks:    tanksPerCycle,
-    })
-    if (error) {
-      // Понятная подсказка, если не применён supabase-fix-atomic.sql
-      if (/function|schema cache/i.test(error.message)) {
-        console.error('⚠ Запустите supabase-fix-atomic.sql в Supabase — иначе производство не работает.')
-      }
-      console.error('produceResources error:',error)
-    }
-    else { fetchAll(); addLog(`✅ +${bricksPerCycle}🧱 +${steelPerCycle}🔩 +${energyPerCycle}⚡ +${popGain}👶`) }
-  }
-
   useEffect(() => {
     // Таймер производства теперь ГЛОБАЛЬНЫЙ (app/components/GlobalProduction.tsx)
     // и работает на всех страницах. Здесь только показываем обратный отсчёт,
@@ -822,30 +701,24 @@ export default function MapPage() {
         if (!check.ok) { sfx.error(); alert('❌ ' + check.reason); return }
         sfx.expand()
 
-        // 1) Списываем деньги и солдата АТОМАРНО.
-        //    Раньше была абсолютная запись из устаревшего снимка —
-        //    два быстрых клика давали 2 территории за 500$ и 1 солдата.
-        const { data: paidExp } = await sb.rpc('spend_my_resources', {
-          d_money: 500, d_soldiers: EXPAND_MIN_SOLDIERS,
+        // ОДНА серверная операция: списание денег и солдата + занятие гекса.
+        // Раньше это были отдельные шаги с «возвратом ресурсов» при ошибке —
+        // а возврат клиент мог запросить и без ошибки. Теперь при неудаче
+        // транзакция откатывается целиком: списывать и возвращать нечего.
+        const { data: claimRes, error: claimErr } = await sb.rpc('claim_territory', {
+          p_x: col, p_y: row, p_capital: false, p_soldiers: EXPAND_MIN_SOLDIERS,
         })
-        if (paidExp !== true) {
+        if (claimErr) {
           sfx.error()
-          alert('❌ Недостаточно денег (нужно 500$) или солдат для расширения.')
+          alert('Ошибка расширения: ' + claimErr.message)
           return
         }
-
-        // 2) Занимаем гекс. Если он уже занят (гонка) — возвращаем ресурсы.
-        const { error: insErr } = await sb.from('territories')
-          .insert([{x:col,y:row,owner_id:expandId,base_income:100,stability:0,has_capital:false}])
-
-        if (insErr) {
-          await sb.rpc('add_my_resources', {
-            d_money: 500, d_soldiers: EXPAND_MIN_SOLDIERS,
-          })
+        if (!(claimRes as any)?.ok) {
           sfx.error()
-          alert(insErr.code === '23505'
+          const reason = (claimRes as any)?.reason
+          alert(reason === 'occupied'
             ? '❌ Этот гекс уже занят — выберите другой.'
-            : 'Ошибка: ' + insErr.message)
+            : '❌ Недостаточно денег (нужно 500$) или солдат для расширения.')
           fetchAll()
           return
         }
@@ -903,24 +776,10 @@ export default function MapPage() {
   }
 
   const applyResourceBonus = async (playerId:string,type:string,col:number,row:number) => {
-    // Бонус выдаём ТОЛЬКО если месторождение ещё не занято.
-    // Раньше проверки не было: повторный захват того же гекса снова давал
-    // +300 ресурса, а запись шла абсолютным значением из старого снимка.
-    const { data: claimed } = await sb.from('hex_resources')
-      .update({ claimed_by: playerId, is_claimed: true })
-      .eq('x', col).eq('y', row)
-      .is('claimed_by', null)
-      .select()
-
-    if (claimed && claimed.length > 0) {
-      const upd: any = {}
-      if (type === 'bricks') upd.d_bricks = 300
-      if (type === 'steel')  upd.d_steel  = 300
-      if (type === 'energy') upd.d_energy = 300
-      if (Object.keys(upd).length > 0) {
-        await sb.rpc('add_my_resources', { ...upd })
-      }
-    }
+    // Бонус выдаёт СЕРВЕР: он сам проверяет, что гекс принадлежит игроку
+    // и что на нём есть месторождение. Клиент больше не решает,
+    // сколько ресурсов начислить и за что.
+    await sb.rpc('claim_hex_bonus', { p_x: col, p_y: row })
     fetchAll()
   }
 
@@ -935,27 +794,27 @@ export default function MapPage() {
     if ((cp.money || 0) < 500) { sfx.error(); alert('Нужно 500$'); return }
 
     // Списываем деньги АТОМАРНО — защита от двойного клика
-    const { data: paidCreate } = await sb.rpc('spend_my_resources', {
-      d_money: 500,
+    // ОДНА серверная операция: списание 500$ + основание государства.
+    // Раньше при ошибке клиент просил вернуть деньги через add_my_resources —
+    // то есть мог попросить возврат и без ошибки.
+    const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
+      p_x: createModal.col, p_y: createModal.row, p_capital: true, p_soldiers: 0,
     })
-    if (paidCreate !== true) { sfx.error(); alert('Недостаточно денег! Нужно 500$'); return }
-
-    // Занимаем гекс. Если он уже занят (гонка) — возвращаем деньги.
-    const { error: insertErr } = await sb.from('territories').insert([{
-      x: createModal.col, y: createModal.row, owner_id: myGP.id,
-      base_income: 100, stability: 0, has_capital: true
-    }])
-    if (insertErr) {
-      await sb.rpc('add_my_resources', { d_money: 500 })
+    if (foundErr) {
+      sfx.error(); alert('Ошибка основания: ' + foundErr.message)
+      setCreateModal(null); fetchAll(); return
+    }
+    if (!(foundRes as any)?.ok) {
       sfx.error()
-      alert(insertErr.code === '23505'
+      const reason = (foundRes as any)?.reason
+      alert(reason === 'occupied'
         ? '❌ Этот гекс уже занял другой игрок — выберите другой.'
-        : 'Ошибка: ' + insertErr.message)
+        : 'Недостаточно денег! Нужно 500$')
       setCreateModal(null); fetchAll(); return
     }
 
     const res = getR(createModal.col, createModal.row)
-    if (res) await applyResourceBonus(myGP.id, res.resource_type, createModal.col, createModal.row)
+    if (res) await sb.rpc('claim_hex_bonus', { p_x: createModal.col, p_y: createModal.row })
     sfx.capture(); setCreateModal(null); recalculateAllStability()
     addLog(`🎉 Государство основано на (${createModal.col},${createModal.row})`)
   }
@@ -971,12 +830,8 @@ export default function MapPage() {
     if((cp.bricks_reserve||0)<totalBricks||(cp.steel_reserve||0)<totalSteel||(cp.energy_reserve||0)<totalEnergy||(cp.money||0)<totalMoney){
       sfx.error(); alert(`Недостаточно ресурсов для ${buildCount} зданий!`); return
     }
-    const inserts = Array.from({length:buildCount},()=>({
-      territory_id:buildPanel.terr.id,owner_id:cp.id,building_type:bt.id,
-      name:bt.label,hex_x:buildPanel.col,hex_y:buildPanel.row,
-      income_bonus:bt.income_bonus,status:'completed',
-      construction_cost:bt.costMoney,level:1,created_at:new Date().toISOString(),
-    }))
+    // Массив для вставки больше не нужен: постройку делает серверная
+    // функция build_structures — она сама берёт цены из справочника.
 
     // ── ПОРЯДОК ВАЖЕН ──
     // 1) Сначала атомарно списываем ресурсы. База сама проверит, что их
@@ -984,30 +839,33 @@ export default function MapPage() {
     // 2) Затем строим. Если вставка упадёт — возвращаем ресурсы.
     // Раньше было наоборот: строили, потом списывали, а при неудаче
     // здания НЕ удалялись — получались бесплатные постройки.
-    const { data: paid, error: payErr } = await sb.rpc('spend_my_resources', {
-      d_money: totalMoney, d_bricks: totalBricks,
-      d_steel: totalSteel, d_energy: totalEnergy,
+    // ОДНА серверная операция: проверка лимита, списание ресурсов и
+    // постройка. Цены берутся из справочника НА СЕРВЕРЕ — клиент их
+    // не присылает, иначе можно было бы построить завод за один доллар.
+    // Возвраты больше не нужны: при любой ошибке транзакция откатывается.
+    const { data: buildRes, error: buildErr } = await sb.rpc('build_structures', {
+      p_territory: buildPanel.terr.id,
+      p_hex_x: buildPanel.col,
+      p_hex_y: buildPanel.row,
+      p_type: bt.id,
+      p_count: buildCount,
     })
-    if (payErr && /function|does not exist|schema cache/i.test(payErr.message)) {
+    if (buildErr && /function|does not exist|schema cache/i.test(buildErr.message)) {
       sfx.error()
-      alert('⚠ База не обновлена: запустите supabase-setup-all.sql в Supabase (SQL Editor).')
+      alert('⚠ База не обновлена: запустите supabase-economy-security.sql в Supabase (SQL Editor).')
       return
     }
-    if (payErr || paid === false) {
-      sfx.error()
-      alert('❌ Недостаточно ресурсов для постройки — возможно, вы уже потратили их.')
-      fetchAll(); return
-    }
-
-    const { error: buildErr } = await sb.from('buildings').insert(inserts)
     if (buildErr) {
-      // Возвращаем ресурсы, чтобы игрок не потерял их впустую
-      await sb.rpc('add_my_resources', {
-        d_money: totalMoney, d_bricks: totalBricks,
-        d_steel: totalSteel, d_energy: totalEnergy,
-      })
       console.error('Build error:', buildErr)
       sfx.error(); alert('Ошибка постройки: ' + buildErr.message)
+      fetchAll(); return
+    }
+    if (!(buildRes as any)?.ok) {
+      sfx.error()
+      const reason = (buildRes as any)?.reason
+      alert(reason === 'limit'
+        ? `❌ На гексе уже ${(buildRes as any)?.have} из 6 зданий.`
+        : '❌ Недостаточно ресурсов для постройки — возможно, вы уже потратили их.')
       fetchAll(); return
     }
 
@@ -1132,24 +990,20 @@ export default function MapPage() {
     const myTanksCount = freshTanks?.length || 0
     if(myTanksCount>=5){ sfx.error(); alert('Максимум 5 танков на карте!'); return }
 
-    // Списываем танк из резерва атомарно
-    const { data: spentTank, error: tankErr } = await sb.rpc('spend_my_resources', {
-      d_tanks: 1,
+    // ОДНА серверная операция: списание танка из резерва + вывод на карту.
+    // Раньше при ошибке вставки клиент просил вернуть танк — и мог
+    // попросить возврат без ошибки, получив танк бесплатно.
+    const { data: tankRes, error: tankErr } = await sb.rpc('place_tank', {
+      p_hex_x: tankPanel.col, p_hex_y: tankPanel.row,
     })
-    if (tankErr || spentTank !== true) {
+    if (tankErr && /function|schema cache/i.test(tankErr.message)) {
       sfx.error()
-      alert(tankErr && /function|schema cache/i.test(tankErr.message)
-        ? '⚠ База не обновлена: запустите supabase-setup-all.sql'
-        : 'Нет готовых танков!')
+      alert('⚠ База не обновлена: запустите supabase-economy-security.sql')
       return
     }
-
-    // Если вставка упадёт — возвращаем танк в резерв, чтобы не потерять его
-    const { error: placeErr } = await sb.from('map_tanks')
-      .insert({owner_id:myGP.id,hex_x:tankPanel.col,hex_y:tankPanel.row})
-    if (placeErr) {
-      await sb.rpc('add_my_resources', { d_tanks: 1 })
-      sfx.error(); alert('Не удалось вывести танк: ' + placeErr.message); return
+    if (tankErr) { sfx.error(); alert('Не удалось вывести танк: ' + tankErr.message); return }
+    if (!(tankRes as any)?.ok) {
+      sfx.error(); alert('Нет готовых танков!'); return
     }
     setTankPanel(null); fetchAll(); addLog(`🛡️ Танк выведен на (${tankPanel.col},${tankPanel.row})`)
     addEvent('info', '🛡️ Танк', `Танк выведен на (${tankPanel.col},${tankPanel.row})`, { col: tankPanel.col, row: tankPanel.row })
@@ -1206,30 +1060,28 @@ export default function MapPage() {
     }
 
     // Переводим налоги в деньги АТОМАРНО.
-    // Раньше деньги и обнуление налогов писались абсолютными значениями
-    // из устаревшего снимка — это затирало доход, полученный за это время.
-    const { error: addErr } = await sb.rpc('add_my_resources', {
-      d_money: tax,
-    })
-    if (addErr) { sfx.error(); alert('Не удалось собрать налоги: ' + addErr.message); return }
-
-    // Обнуляем собранный налог
-    const { error: clrErr } = await sb.from('players')
-      .update({ tax_reserve: 0 }).eq('id', myGP.id)
-    if (clrErr) console.error('tax reset:', clrErr)
-
-    // Бухгалтерия: налог — это СОЗДАНИЕ денег (faucet)
-    const sessionId = localStorage.getItem('gameSessionId')
-    if (sessionId) {
-      await sb.rpc('log_my_money', {
-        p_kind: 'faucet', p_source: 'tax', p_amount: tax,
-      })
+    // ВАЖНО: раньше это были ДВЕ операции — начислить деньги и обнулить
+    // резерв. Но обнуление отклонялось защитным триггером, поэтому налог
+    // можно было собирать повторно, нажимая кнопку.
+    // Теперь сервер делает всё одной транзакцией: читает резерв,
+    // обнуляет его и начисляет ровно ту же сумму. Повтор невозможен.
+    const { data: collectRes, error: colErr } = await sb.rpc('collect_my_taxes')
+    if (colErr) {
+      sfx.error()
+      alert('Не удалось собрать налоги: ' + colErr.message)
+      return
+    }
+    const collected = Number((collectRes as any)?.collected || 0)
+    if (!(collectRes as any)?.ok || collected <= 0) {
+      sfx.error()
+      alert('Налогов пока нет — сумма собирается со временем.')
+      return
     }
 
     sfx.capture()
     fetchAll()
-    addLog(`💰 Собраны налоги: +${tax}$`)
-    addEvent('success', '💰 Налоги собраны', `+${tax}$ в казну`, { amount: tax })
+    addLog(`💰 Собраны налоги: +${collected}$`)
+    addEvent('success', '💰 Налоги собраны', `+${collected}$ в казну`, { amount: collected })
   }
 
   const sortedPlayers = [...players].sort((a,b)=>((b.bricks_reserve||0)+(b.steel_reserve||0)+(b.energy_reserve||0)+(b.money||0))-((a.bricks_reserve||0)+(a.steel_reserve||0)+(a.energy_reserve||0)+(a.money||0)))
@@ -1272,23 +1124,27 @@ export default function MapPage() {
       />
 
       {resourcesPanel && (
-        <ResourcesPanel
-          myResources={myResources}
-          bonusSources={bonusSources}
-          dispPlayer={dispPlayer}
-          onClose={() => setResourcesPanel(false)}
-          onCollect={handleCollectResources}
-        />
+          <ResourcesPanel
+            myResources={myResources}
+            bonusSources={bonusSources}
+            dispPlayer={dispPlayer}
+            businessCount={myGP ? buildings.filter(b =>
+              b.owner_id === myGP.id && b.building_type === 'small_business' && b.status === 'completed'
+            ).length : 0}
+            onClose={() => setResourcesPanel(false)}
+            onCollect={handleCollectResources}
+          />
       )}
       {buildPanel && (
         <BuildPanel
           buildPanel={buildPanel}
           dispPlayer={dispPlayer}
           myResources={myResources}
-          buildCount={buildCount}
-          buildTab={buildTab}
-          buildingsForTab={buildingsForTab}
-          onClose={() => setBuildPanel(null)}
+            buildCount={buildCount}
+            buildTab={buildTab}
+            buildingsForTab={buildingsForTab}
+            hexBuildingsCount={getBs(buildPanel.col, buildPanel.row).length}
+            onClose={() => setBuildPanel(null)}
           onSetBuildCount={setBuildCount}
           onSetBuildTab={setBuildTab}
           onBuild={doBuild}
@@ -1356,6 +1212,9 @@ export default function MapPage() {
                 <feGaussianBlur stdDeviation="4" result="coloredBlur"/>
                 <feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge>
               </filter>
+              {/* Микро-сетка (19 гексов) — определяется ОДИН раз на карту,
+                  каждый гекс ссылается на неё через <use>. */}
+              <MicroHexDefs />
             </defs>
             
             <CityRoads cities={citiesWithRoads} />
@@ -1445,7 +1304,7 @@ export default function MapPage() {
           )}
 
           {ctxMenu&&(
-            <div className="fixed z-[999] bg-[#12161c] border border-zinc-700 rounded-2xl shadow-2xl p-1.5 min-w-[190px] animate-in zoom-in-95 duration-100"
+            <div className="fixed z-[999] bg-[#12161c] border border-zinc-700 rounded-2xl shadow-2xl p-1.5 min-w-[190px] nexus-fade-up-95 duration-100"
               style={{left:Math.min(ctxMenu.x,window.innerWidth-220),top:Math.min(ctxMenu.y-20,window.innerHeight-450)}}
               onClick={e=>e.stopPropagation()}>
               {([
@@ -1494,7 +1353,7 @@ export default function MapPage() {
 
       {rocketPanel&&(
         <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[200]" onClick={()=>setRocketPanel(null)}>
-          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl animate-in zoom-in-95" onClick={e=>e.stopPropagation()}>
+          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl nexus-fade-up-95" onClick={e=>e.stopPropagation()}>
             <h2 className="text-xl font-black text-white mb-2">🚀 Ракетная установка</h2>
             <p className="text-zinc-500 text-sm mb-4">Позиция ({rocketPanel.col},{rocketPanel.row})</p>
             <div className="bg-red-900/20 border border-red-800/40 rounded-xl p-4 mb-6">
@@ -1513,7 +1372,7 @@ export default function MapPage() {
 
       {tankPanel&&(
         <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[200]" onClick={()=>setTankPanel(null)}>
-          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl animate-in zoom-in-95" onClick={e=>e.stopPropagation()}>
+          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl nexus-fade-up-95" onClick={e=>e.stopPropagation()}>
             <h2 className="text-xl font-black text-white mb-2">🛡️ Завод танков</h2>
             <p className="text-zinc-500 text-sm mb-4">Позиция ({tankPanel.col},{tankPanel.row})</p>
             <div className="bg-cyan-900/20 border border-cyan-800/40 rounded-xl p-4 mb-3">
@@ -1532,7 +1391,7 @@ export default function MapPage() {
 
       {demolishPanel&&(
         <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[200]" onClick={()=>setDemolishPanel(null)}>
-          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-md w-full mx-4 shadow-2xl animate-in zoom-in-95" onClick={e=>e.stopPropagation()}>
+          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-md w-full mx-4 shadow-2xl nexus-fade-up-95" onClick={e=>e.stopPropagation()}>
             <h2 className="text-xl font-black text-orange-400 mb-2">💥 Разобрать постройку</h2>
             <p className="text-zinc-500 text-sm mb-4">Гекс ({demolishPanel.col},{demolishPanel.row})</p>
             <div className="bg-orange-900/20 border border-orange-700/40 rounded-xl p-3 mb-4 text-xs text-orange-300">

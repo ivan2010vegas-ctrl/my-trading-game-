@@ -10,8 +10,8 @@ interface Props {
 export function CreateModal({ createModal, myGP, onCreate, onClose }: Props) {
   if (!createModal || !myGP) return null
   return (
-    <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[200]">
-      <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl">
+    <div className="fixed inset-0 bg-black/80 nexus-backdrop flex items-center justify-center z-[200]">
+      <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl nexus-fade-up">
         <h2 className="text-xl font-black text-yellow-500 mb-2 uppercase text-center">Основать государство</h2>
         <p className="text-zinc-500 text-xs text-center mb-6">Гекс ({createModal.col}, {createModal.row})</p>
 

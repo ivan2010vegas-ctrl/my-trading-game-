@@ -825,6 +825,12 @@ export default function Home() {
               💱 Биржа
             </Link>
             <Link
+              href="/trade"
+              className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-amber-700/50 text-amber-500 hover:text-amber-400 hover:border-amber-500 transition-all"
+            >
+              🔄 Ресурсы
+            </Link>
+            <Link
               href="/map"
               className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-zinc-700 text-zinc-500 hover:text-yellow-500 hover:border-yellow-500 transition-all"
             >
@@ -1684,7 +1690,7 @@ export default function Home() {
       {buyModal && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-[300]">
           <div
-            className={`bg-[#12161c] border border-zinc-800 rounded-3xl shadow-2xl animate-in zoom-in-95 duration-150 ${
+            className={`bg-[#12161c] border border-zinc-800 rounded-3xl shadow-2xl nexus-fade-up-95 duration-150 ${
               isMobile ? 'w-full rounded-b-none fixed bottom-0 p-6' : 'p-8 max-w-sm w-full mx-4'
             }`}
           >
@@ -1805,7 +1811,7 @@ export default function Home() {
       {sellModal && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-[300]">
           <div
-            className={`bg-[#12161c] border border-zinc-800 rounded-3xl shadow-2xl animate-in zoom-in-95 ${
+            className={`bg-[#12161c] border border-zinc-800 rounded-3xl shadow-2xl nexus-fade-up-95 ${
               isMobile ? 'w-full rounded-b-none fixed bottom-0 p-6' : 'p-8 max-w-sm w-full mx-4'
             }`}
           >
@@ -1918,7 +1924,7 @@ export default function Home() {
       {currencyBuyModal && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-[300]">
           <div
-            className={`bg-[#12161c] border border-zinc-800 rounded-3xl shadow-2xl animate-in zoom-in-95 ${
+            className={`bg-[#12161c] border border-zinc-800 rounded-3xl shadow-2xl nexus-fade-up-95 ${
               isMobile ? 'w-full rounded-b-none fixed bottom-0 p-6' : 'p-8 max-w-sm w-full mx-4'
             }`}
           >
@@ -2008,7 +2014,7 @@ export default function Home() {
       {/* ===== МОДАЛКА ДИВИДЕНДОВ ===== */}
       {showDivModal && (
         <div className="fixed bottom-0 left-0 right-0 z-[400] flex justify-center pb-6 px-4">
-          <div className="bg-[#12161c] border border-purple-500/40 rounded-3xl p-6 max-w-md w-full shadow-2xl animate-in slide-in-from-bottom duration-200">
+          <div className="bg-[#12161c] border border-purple-500/40 rounded-3xl p-6 max-w-md w-full shadow-2xl nexus-fade-up">
             <div className="flex justify-between items-center mb-4">
               <h3 className="text-base font-black text-purple-400 uppercase">💰 Настройка дивидендов</h3>
               <button
@@ -2099,7 +2105,7 @@ export default function Home() {
       {/* ===== МОДАЛКА ПРОФИЛЯ ===== */}
       {showProfile && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-[300]">
-          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl animate-in zoom-in-95">
+          <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl nexus-fade-up-95">
             <h2 className="text-xl font-black text-white mb-6 uppercase">Профиль</h2>
             <div className="space-y-5">
               <div>

@@ -9,28 +9,35 @@
 // показывает страницу. Вход кэшируется, поэтому задержка — один раз.
 import { useEffect, useState } from 'react'
 import { ensureAuth } from '@/lib/auth'
+import { LoadingScreen, type LoadStage } from './LoadingScreen'
 
 export default function AuthGate({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false)
+  const [stage, setStage] = useState<LoadStage>('connect')
+  const [hint, setHint] = useState('Устанавливаем соединение')
 
   useEffect(() => {
     let cancelled = false
+
+    // Показываем игроку, что именно происходит — иначе кажется, что зависло.
+    const t1 = setTimeout(() => { if (!cancelled) { setStage('auth'); setHint('Создаём аккаунт') } }, 450)
+    const t2 = setTimeout(() => { if (!cancelled) { setStage('session'); setHint('Проверяем сессию') } }, 1300)
+
     ensureAuth()
       .catch(() => null)
-      .finally(() => { if (!cancelled) setReady(true) })
-    return () => { cancelled = true }
+      .finally(() => {
+        if (cancelled) return
+        setStage('data')
+        setHint('Загружаем данные')
+        // Небольшая пауза: резкий «прыжок» из загрузки в игру
+        // выглядит как сбой, плавный переход — как готовность
+        setTimeout(() => { if (!cancelled) setReady(true) }, 300)
+      })
+
+    return () => { cancelled = true; clearTimeout(t1); clearTimeout(t2) }
   }, [])
 
-  if (!ready) {
-    return (
-      <div className="min-h-screen bg-[#0b0e11] flex items-center justify-center">
-        <div className="text-center">
-          <div className="w-10 h-10 border-2 border-zinc-700 border-t-yellow-500 rounded-full animate-spin mx-auto mb-4" />
-          <p className="text-zinc-500 text-sm font-bold uppercase tracking-widest">Подключение...</p>
-        </div>
-      </div>
-    )
-  }
+  if (!ready) return <LoadingScreen stage={stage} hint={hint} />
 
   return <>{children}</>
 }

@@ -1,8 +1,10 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #0b0e11;
+  --foreground: #eaecef;
+  --nexus-amber: #f59e0b;
+  --nexus-green: #22c55e;
 }
 
 @theme inline {
@@ -12,15 +14,124 @@
   --font-mono: var(--font-geist-mono);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  /* Игра тёмная — светлая схема браузера тут только мешает */
+  color-scheme: dark;
+  scroll-behavior: smooth;
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}
+
+/* ════════════════════════════════════════════════════════════
+   АНИМАЦИИ
+   ════════════════════════════════════════════════════════════ */
+
+/* Появление снизу — для карточек и панелей */
+@keyframes nexus-fade-up {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.nexus-fade-up { animation: nexus-fade-up .42s cubic-bezier(.22,.9,.3,1) both; }
+
+/* Появление логотипа — с лёгким увеличением */
+@keyframes nexus-logo-in {
+  0%   { opacity: 0; transform: scale(.75) rotate(-6deg); }
+  60%  { opacity: 1; transform: scale(1.06) rotate(2deg); }
+  100% { opacity: 1; transform: scale(1) rotate(0); }
+}
+.nexus-logo-in { animation: nexus-logo-in .7s cubic-bezier(.22,.9,.3,1) both; }
+
+/* Бегущий блик на полосе прогресса */
+@keyframes nexus-shimmer {
+  from { background-position: 200% 0; }
+  to   { background-position: -200% 0; }
+}
+
+/* Мягкое дыхание — для индикаторов ожидания */
+@keyframes nexus-breathe {
+  0%, 100% { opacity: .45; }
+  50%      { opacity: 1; }
+}
+.nexus-breathe { animation: nexus-breathe 2s ease-in-out infinite; }
+
+/* Всплывающее число (доход, убыток) */
+@keyframes nexus-float-up {
+  0%   { opacity: 0; transform: translateY(6px) scale(.9); }
+  25%  { opacity: 1; transform: translateY(-2px) scale(1); }
+  100% { opacity: 0; transform: translateY(-22px) scale(.96); }
+}
+.nexus-float-up { animation: nexus-float-up 1.5s ease-out both; }
+
+/* Пульс успеха — короткая вспышка зелёным */
+@keyframes nexus-success {
+  0%   { box-shadow: 0 0 0 0 rgba(34,197,94,.5); }
+  100% { box-shadow: 0 0 0 14px rgba(34,197,94,0); }
+}
+.nexus-success { animation: nexus-success .7s ease-out; }
+
+/* Пульс ошибки */
+@keyframes nexus-error {
+  0%, 100% { transform: translateX(0); }
+  20%      { transform: translateX(-5px); }
+  40%      { transform: translateX(5px); }
+  60%      { transform: translateX(-3px); }
+  80%      { transform: translateX(3px); }
+}
+.nexus-error { animation: nexus-error .42s ease-in-out; }
+
+/* Появление панели справа — для модальных окон */
+@keyframes nexus-slide-in {
+  from { opacity: 0; transform: translateX(24px); }
+  to   { opacity: 1; transform: translateX(0); }
+}
+.nexus-slide-in { animation: nexus-slide-in .3s cubic-bezier(.22,.9,.3,1) both; }
+
+/* Затемнение фона под модальным окном */
+@keyframes nexus-backdrop {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+.nexus-backdrop { animation: nexus-backdrop .22s ease-out both; }
+
+/* ════════════════════════════════════════════════════════════
+   ПРОКРУТКА
+   ════════════════════════════════════════════════════════════ */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: #12161c; }
+::-webkit-scrollbar-thumb {
+  background: #2b3139;
+  border-radius: 5px;
+  border: 2px solid #12161c;
+}
+::-webkit-scrollbar-thumb:hover { background: #3a424d; }
+
+/* ════════════════════════════════════════════════════════════
+   ПОЛЕЗНОЕ
+   ════════════════════════════════════════════════════════════ */
+
+/* Убираем стрелки у числовых полей — они мешают в игровых формах */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] { -moz-appearance: textfield; }
+
+/* Выделение в цвет игры */
+::selection { background: rgba(245,158,11,.3); color: #fff; }
+
+/* Уважаем настройку «меньше движения» */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

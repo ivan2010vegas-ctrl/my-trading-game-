@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Микро-гексы: сравнение</title>
+<style>
+  body { background:#0b0e11; color:#eaecef; font-family: system-ui, sans-serif; padding:24px; }
+  h2 { font-size:14px; text-transform:uppercase; letter-spacing:1px; color:#a1a1aa; margin:0 0 12px; }
+  .row { display:flex; gap:48px; flex-wrap:wrap; }
+  .card { text-align:center; }
+  .bad { color:#ef4444; } .good { color:#22c55e; }
+  .note { font-size:12px; color:#71717a; margin-top:8px; max-width:220px; }
+</style>
+</head>
+<body>
+<h1 style="font-size:18px;margin:0 0 24px">Микро-сетка внутри гекса — проверка геометрии</h1>
+<div class="row" id="out"></div>
+<script>
+const SIZE = 36;
+
+function hexPoints(cx, cy, r) {
+  return Array.from({length:6},(_,i)=>{
+    const a = (Math.PI/3)*i - Math.PI/6
+    return `${cx + r*Math.cos(a)},${cy + r*Math.sin(a)}`
+  }).join(' ')
+}
+
+const OFFSETS = []
+for (let q=-2;q<=2;q++)
+  for (let r=Math.max(-2,-q-2); r<=Math.min(2,-q+2); r++)
+    OFFSETS.push({q,r})
+
+function microPath(cx, cy, ratio) {
+  const R = SIZE/ratio, W = Math.sqrt(3)*R
+  let d = ''
+  for (const {q,r} of OFFSETS) {
+    const x = cx + W*(q + r/2), y = cy + R*1.5*r
+    for (let k=0;k<6;k++) {
+      const a = (Math.PI/3)*k - Math.PI/6
+      d += (k===0?'M':'L') + (x + R*Math.cos(a)).toFixed(2) + ',' + (y + R*Math.sin(a)).toFixed(2)
+    }
+    d += 'Z'
+  }
+  return d
+}
+
+// Показываем два гекса: старый (2.65) и новый (5.2), плюс сетку 3x3 соседей для нового
+function card(ratio, label, cls, note, showNeighbors) {
+  const S = 200
+  const cx = S/2, cy = S/2
+  let svg = `<svg width="${showNeighbors?S*3:S}" height="${showNeighbors?S*3:S}" viewBox="0 0 ${showNeighbors?S*3:S} ${showNeighbors?S*3:S}" style="background:#12161c;border-radius:12px;border:1px solid #27272a">`
+
+  const w = Math.sqrt(3)*SIZE
+  const positions = showNeighbors
+    ? [[0,0],[1,0],[0,1],[2,0],[1,1],[0,2],[2,1],[1,2],[2,2]]
+    : [[0,0]]
+
+  for (const [col,row] of positions) {
+    const x = col*w + (row%2)*(w/2) + SIZE*2 + (showNeighbors? S/2 : 0)
+    const y = row*SIZE*1.5 + SIZE*1.5 + (showNeighbors? S/2 : 0)
+    svg += `<polygon points="${hexPoints(x,y,SIZE)}" fill="#22c55e" opacity="0.25" stroke="#09090b" stroke-width="1"/>`
+    svg += `<path d="${microPath(x,y,ratio)}" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="0.5"/>`
+  }
+  svg += `</svg>`
+  return `<div class="card"><h2 class="${cls}">${label}</h2>${svg}<div class="note">${note}</div></div>`
+}
+
+document.getElementById('out').innerHTML =
+  card(2.65, '❌ Было: ratio 2.65', 'bad',
+       'Микро-гексы вылезают за границы большого гекса и налезают на соседей', true) +
+  card(5.2, '✅ Стало: ratio 5.2', 'good',
+       '19 гексов ровно вписаны внутрь, линии еле видны (10% прозрачности)', true)
+</script>
+</body>
+</html>

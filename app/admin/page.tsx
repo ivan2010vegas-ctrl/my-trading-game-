@@ -74,6 +74,9 @@ export default function AdminPanel() {
   const [stocks, setStocks]           = useState<any[]>([])
   const [territories, setTerritories] = useState<any[]>([])
   const [sessions, setSessions]       = useState<any[]>([])
+  // Доступ проверяется НА СЕРВЕРЕ. Прятать ссылку бесполезно —
+  // любой может открыть /admin вручную, но данные не загрузятся.
+  const [isAdmin, setIsAdmin]         = useState<boolean | null>(null)
   const [editingStock, setEditingStock]   = useState<any>(null)
   const [loading, setLoading]             = useState(true)
   const [activeTab, setActiveTab]         = useState<Tab>('players')
@@ -90,6 +93,21 @@ export default function AdminPanel() {
   }
 
   const fetchData = async () => {
+    // Проверяем права серверной функцией (не по флагу в React!)
+    const { data: adminFlag, error: adminErr } = await supabase.rpc('is_admin')
+    if (adminErr) {
+      console.error('is_admin:', adminErr.message)
+      setIsAdmin(false)
+      setLoading(false)
+      return
+    }
+    if (adminFlag !== true) {
+      setIsAdmin(false)
+      setLoading(false)
+      return
+    }
+    setIsAdmin(true)
+
     const [p, s, t, sess] = await Promise.all([
       supabase.from('players').select('*').order('money', { ascending: false }),
       supabase.from('stocks').select('*').order('id'),
@@ -118,48 +136,60 @@ export default function AdminPanel() {
   }
   const saveEditPlayer = async () => {
     if (!editingPlayer) return
-    await supabase.from('players').update({
-      name: editForm.name,
-      color: editForm.color,
-      money: parseInt(editForm.money) || 0,
-      stability: Math.min(100, Math.max(0, parseInt(editForm.stability) || 100))
-    }).eq('id', editingPlayer.id)
+    // Через серверную функцию: она сама проверит права
+    const { error } = await supabase.rpc('admin_update_player', {
+      p_player: editingPlayer.id,
+      p_name: editForm.name,
+      p_color: editForm.color,
+      p_money: parseInt(editForm.money) || 0,
+      p_stability: Math.min(100, Math.max(0, parseInt(editForm.stability) || 100)),
+    })
+    if (error) { showToast('❌ ' + error.message); return }
     setEditingPlayer(null)
     showToast('✅ Игрок сохранён')
     fetchData()
   }
   const deletePlayer = async (id: string, name: string) => {
     if (!confirm(`Удалить "${name}" и все его данные?`)) return
-    await supabase.from('territories').delete().eq('owner_id', id)
-    await supabase.from('players').delete().eq('id', id)
+    const { error } = await supabase.rpc('admin_delete_player', { p_player: id })
+    if (error) { showToast('❌ ' + error.message); return }
     showToast('🗑 Игрок удалён')
     fetchData()
   }
   const adjustBalance = async (id: string, current: number) => {
     const val = prompt('Изменить баланс (н-р: 1000 или -500):')
     if (!val) return
-    await supabase.from('players').update({ money: current + parseInt(val) }).eq('id', id)
+    const { error } = await supabase.rpc('admin_adjust_money', {
+      p_player: id, p_delta: parseInt(val),
+    })
+    if (error) { showToast('❌ ' + error.message); return }
     fetchData()
   }
 
   // ── Территории ──
   const deleteTerritory = async (id: string) => {
-    await supabase.from('territories').delete().eq('id', id)
+    const { error } = await supabase.rpc('admin_delete_territory', { p_territory: id })
+    if (error) { showToast('❌ ' + error.message); return }
     fetchData()
   }
   const deleteAllTerritories = async (ownerId: string, name: string) => {
     if (!confirm(`Удалить ВСЕ территории "${name}"?`)) return
-    await supabase.from('territories').delete().eq('owner_id', ownerId)
+    const { error } = await supabase.rpc('admin_delete_territories_of', { p_owner: ownerId })
+    if (error) { showToast('❌ ' + error.message); return }
     showToast('🗑 Территории удалены')
     fetchData()
   }
   const toggleCapital = async (t: any) => {
-    await supabase.from('territories').update({ has_capital: !t.has_capital }).eq('id', t.id)
+    const { error } = await supabase.rpc('admin_toggle_capital', { p_territory: t.id })
+    if (error) { showToast('❌ ' + error.message); return }
     fetchData()
   }
   const saveChangeOwner = async () => {
     if (!changingOwner) return
-    await supabase.from('territories').update({ owner_id: newOwnerId || null }).eq('id', changingOwner.id)
+    const { error } = await supabase.rpc('admin_set_territory_owner', {
+      p_territory: changingOwner.id, p_owner: newOwnerId || null,
+    })
+    if (error) { showToast('❌ ' + error.message); return }
     setChangingOwner(null)
     fetchData()
   }
@@ -177,8 +207,12 @@ export default function AdminPanel() {
   }
   const saveChanges = async () => {
     const { price } = getCalc(editingStock)
-    await supabase.from('stocks').update({ active_modifiers: editingStock.active_modifiers, price }).eq('id', editingStock.id)
-    await supabase.from('stock_price_history').insert([{ stock_id: editingStock.id, price }])
+    const { error } = await supabase.rpc('admin_update_stock', {
+      p_stock: editingStock.id,
+      p_price: price,
+      p_modifiers: editingStock.active_modifiers,
+    })
+    if (error) { showToast('❌ ' + error.message); return }
     setEditingStock(null)
     showToast('✅ Акция обновлена')
     fetchData()
@@ -190,35 +224,43 @@ export default function AdminPanel() {
   }
   const confirmEndSession = async (winnerId: string | null) => {
     if (!endingSession) return
-    await supabase.from('game_sessions').update({
-      status: 'finished',
-      winner_id: winnerId || null,
-      ends_at: new Date().toISOString(),
-    }).eq('id', endingSession.id)
-    // Уведомляем всех игроков
-    const sessionPlayers = players.filter(p => p.game_session_id === endingSession.id)
-    const winner = sessionPlayers.find(p => p.id === winnerId)
-    for (const p of sessionPlayers) {
-      await supabase.from('notifications').insert({
-        player_id: p.id,
-        type: 'game_end',
-        title: '🏁 ИГРА ЗАВЕРШЕНА!',
-        message: winner ? `🏆 Победитель: ${winner.name}!` : '🤝 Ничья!',
-      }).select()
-    }
+    // Завершение игры и уведомления — одной серверной операцией
+    const { error } = await supabase.rpc('admin_end_session', {
+      p_session: endingSession.id,
+      p_winner: winnerId,
+    })
+    if (error) { showToast('❌ ' + error.message); return }
     setEndingSession(null)
     showToast('🏁 Игра завершена!')
     fetchData()
   }
   const deleteSession = async (id: string) => {
     if (!confirm('Удалить сессию?')) return
-    await supabase.from('game_sessions').delete().eq('id', id)
+    const { error } = await supabase.rpc('admin_delete_session', { p_session: id })
+    if (error) { showToast('❌ ' + error.message); return }
     fetchData()
   }
 
   if (loading) return (
     <div className="h-screen bg-black flex items-center justify-center font-black text-white text-2xl animate-pulse">
       ADMIN_LOADING...
+    </div>
+  )
+
+  // Нет прав — показываем заглушку. Данные даже не запрашивались,
+  // а любые админ-операции сервер отклонит в любом случае.
+  if (isAdmin !== true) return (
+    <div className="h-screen bg-[#0a0a0c] flex items-center justify-center p-6">
+      <div className="text-center max-w-md">
+        <p className="text-6xl mb-4">🔒</p>
+        <h1 className="text-2xl font-black text-white mb-2">Доступ закрыт</h1>
+        <p className="text-zinc-500 text-sm mb-6">
+          Эта страница доступна только администраторам игры.
+        </p>
+        <Link href="/" className="inline-block bg-yellow-500 text-black px-6 py-3 rounded-xl font-black hover:bg-yellow-400 transition-all">
+          ← Вернуться в игру
+        </Link>
+      </div>
     </div>
   )
 

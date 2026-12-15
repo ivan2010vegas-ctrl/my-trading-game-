@@ -1,14 +1,9 @@
 'use client'
 import { useEffect, useRef, useState } from 'react'
-import { createClient } from '@supabase/supabase-js'
 import { useRouter } from 'next/navigation'
 import { GOVERNMENT_TYPES, PRESET_COLORS } from '../map/constants'
-import { ensureAuth } from '@/lib/auth'
-
-const sb = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-)
+import { ensureAuth, claimPlayer } from '@/lib/auth'
+import { supabase as sb } from '@/lib/supabase'
 
 function genCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -127,7 +122,34 @@ function describeDbError(err: any): string {
 
 export default function LobbyPage() {
   const router = useRouter()
-  const [screen, setScreen] = useState<'home' | 'create' | 'join' | 'room'>('home')
+  const [screen, setScreen] = useState<'home' | 'create' | 'join' | 'room' | 'browse'>('home')
+  // Список открытых комнат — чтобы можно было присоединиться без кода
+  const [rooms, setRooms] = useState<any[]>([])
+  const [roomsLoading, setRoomsLoading] = useState(false)
+
+  /** Загружаем открытые комнаты вместе с числом игроков */
+  const loadRooms = async () => {
+    setRoomsLoading(true)
+    const { data } = await sb.from('game_sessions')
+      .select('*')
+      .in('status', ['lobby', 'active'])
+      .order('created_at', { ascending: false })
+      .limit(30)
+
+    const list = data || []
+    // Считаем игроков в каждой комнате одним запросом
+    let counts: Record<string, number> = {}
+    if (list.length) {
+      const { data: pls } = await sb.from('players')
+        .select('game_session_id')
+        .in('game_session_id', list.map((s: any) => s.id))
+      ;(pls || []).forEach((p: any) => {
+        counts[p.game_session_id] = (counts[p.game_session_id] || 0) + 1
+      })
+    }
+    setRooms(list.map((s: any) => ({ ...s, playerCount: counts[s.id] || 0 })))
+    setRoomsLoading(false)
+  }
   const [session, setSession] = useState<any>(null)
   const [players, setPlayers] = useState<any[]>([])
   const [myPlayer, setMyPlayer] = useState<any>(null)
@@ -291,6 +313,10 @@ export default function LobbyPage() {
 
   const createRoom = async () => {
     if (!playerName.trim()) { setError('Введите имя!'); return }
+    // Берём uid НАПРЯМУЮ, а не из состояния: состояние могло ещё не
+    // установиться, и вставка игрока упала бы на проверке RLS.
+    const uid = authUid || await ensureAuth()
+    if (!uid) { setError('Не удалось войти в аккаунт. Обновите страницу.'); return }
     setLoading(true)
     
     const code = genCode()
@@ -308,7 +334,7 @@ export default function LobbyPage() {
       color: playerColor,
       government_type: govType,
       game_session_id: s.id,
-      owner_user_id: authUid,
+        owner_user_id: uid,
       is_active: true,
       money: 15000,
       bricks_reserve: 800,
@@ -358,71 +384,61 @@ export default function LobbyPage() {
     setLoading(false)
   }
 
-  const joinRoom = async () => {
-    if (!playerName.trim()) { setError('Введите имя!'); return }
-    if (!joinCode.trim()) { setError('Введите код!'); return }
-    
-    setLoading(true)
-    setError('')
-    
-    const { data: s } = await sb.from('game_sessions')
-      .select('*').eq('code', joinCode.toUpperCase().trim()).maybeSingle()
-    
-    if (!s) { 
-      setError('Комната с таким кодом не найдена. Проверьте код.'); 
-      setLoading(false); 
-      return 
-    }
+const joinRoom = async () => {
+  if (!playerName.trim()) {
+    setError('Введите имя!')
+    return
+  }
 
-    const { data: existing } = await sb.from('players')
-      .select('*').eq('game_session_id', s.id)
-    const roomPlayers = existing || []
+  const normalizedCode = joinCode.trim().toUpperCase()
 
-    // ── Возврат в игру: игрок с таким именем уже есть в комнате ──
-    // Это позволяет зайти обратно после перезагрузки страницы
-    // или вылета — даже если игра уже началась.
-    const mine = roomPlayers.find(
-      (p: any) => p.name.trim().toLowerCase() === playerName.trim().toLowerCase()
+  if (!normalizedCode) {
+    setError('Введите код!')
+    return
+  }
+
+  const uid = authUid || await ensureAuth()
+
+  if (!uid) {
+    setError('Не удалось войти в аккаунт. Обновите страницу.')
+    return
+  }
+
+  setLoading(true)
+  setError('')
+
+  const { data: s, error: sErr } = await sb
+    .from('game_sessions')
+    .select('*')
+    .eq('code', normalizedCode)
+    .maybeSingle()
+
+  if (sErr) {
+    console.error('[JOIN ROOM] Ошибка поиска:', sErr)
+
+    setError(
+      `Ошибка поиска комнаты: ${sErr.message} (${sErr.code || 'без кода'})`
     )
-    if (mine) {
-      localStorage.setItem('gameSessionId', s.id)
-      localStorage.setItem('mapPlayerId', mine.id)
-      setSession(s)
-      setMyPlayer(mine)
-      setPlayers(roomPlayers)
-      setScreen('room')
-      setLoading(false)
-      // Игра идёт — сразу на карту
-      if (s.status === 'active') {
-        setTimeout(() => router.push('/map'), 400)
-      }
-      return
-    }
 
-    // ── Новый игрок ──
-    if (s.status !== 'lobby') {
-      setError('Игра уже началась. Войти можно только под именем, которое уже в игре.')
-      setLoading(false)
-      return
-    }
-    if (roomPlayers.length >= 4) {
-      setError('Комната заполнена (максимум 4 игрока)!')
-      setLoading(false)
-      return
-    }
-    // Имя не должно повторяться — иначе вернёмся не в свой аккаунт
-    if (roomPlayers.some((p: any) => p.name.trim().toLowerCase() === playerName.trim().toLowerCase())) {
-      setError('Такое имя уже занято в этой комнате — выберите другое.')
-      setLoading(false)
-      return
-    }
+    setLoading(false)
+    return
+  }
+
+  if (!s) {
+    setError('Комната с таким кодом не найдена. Проверьте код.')
+    setLoading(false)
+    return
+  }
+
+  // Дальше оставь существующий код joinRoom,
+  // начиная с запроса игроков этой комнаты.
     
     const { data: p, error: pErr } = await sb.from('players').insert({
       name: playerName.trim(),
       color: playerColor,
       government_type: govType,
       game_session_id: s.id,
-      owner_user_id: authUid,
+      owner_user_id: uid,
       is_active: true,
       money: 15000,
       bricks_reserve: 800,
@@ -582,14 +598,72 @@ export default function LobbyPage() {
 
             <div className="space-y-3">
               <button onClick={() => setScreen('create')}
-                className="w-full py-5 rounded-2xl font-black text-xl text-black bg-gradient-to-r from-yellow-500 to-yellow-600 hover:from-yellow-400 hover:to-yellow-500 transition-all">
+                className="w-full py-5 rounded-2xl font-black text-xl text-black bg-gradient-to-r from-yellow-500 to-yellow-600 hover:from-yellow-400 hover:to-yellow-500 transition-all hover:scale-[1.02] active:scale-[0.99] shadow-lg shadow-yellow-500/20">
                 🏰 Создать комнату
               </button>
+              <button onClick={() => { setScreen('browse'); loadRooms() }}
+                className="w-full bg-white/5 hover:bg-white/10 border border-white/10 py-5 rounded-2xl font-black text-xl transition-all hover:scale-[1.02] active:scale-[0.99]">
+                🌐 Открытые комнаты
+              </button>
               <button onClick={() => setScreen('join')}
-                className="w-full bg-white/5 hover:bg-white/10 border border-white/10 py-5 rounded-2xl font-black text-xl transition-all">
+                className="w-full bg-white/5 hover:bg-white/10 border border-white/10 py-5 rounded-2xl font-black text-xl transition-all hover:scale-[1.02] active:scale-[0.99]">
                 🚪 Войти по коду
               </button>
             </div>
+          </div>
+        )}
+
+        {/* Открытые комнаты */}
+        {screen === 'browse' && (
+          <div className="max-w-2xl w-full bg-black/40 backdrop-blur-sm border border-white/10 rounded-3xl p-8 nexus-fade-up">
+            <div className="flex justify-between items-center mb-6">
+              <h2 className="text-xl font-black text-yellow-500">🌐 Открытые комнаты</h2>
+              <button onClick={loadRooms} disabled={roomsLoading}
+                className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-zinc-700/50 text-zinc-500 hover:text-yellow-400 transition-all disabled:opacity-40">
+                {roomsLoading ? '⏳' : '🔄 Обновить'}
+              </button>
+            </div>
+
+            {roomsLoading && rooms.length === 0 ? (
+              <div className="space-y-2">
+                {[1,2,3].map(i => <div key={i} className="h-16 bg-white/5 rounded-xl animate-pulse" />)}
+              </div>
+            ) : rooms.length === 0 ? (
+              <div className="text-center py-12">
+                <p className="text-5xl mb-3">📭</p>
+                <p className="text-zinc-400 font-bold">Открытых комнат нет</p>
+                <p className="text-zinc-600 text-sm mt-2">Создайте свою — она появится здесь для других</p>
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-[55vh] overflow-y-auto pr-1">
+                {rooms.map((r: any, i: number) => (
+                  <button
+                    key={r.id}
+                    onClick={() => {
+                      setJoinCode(r.code)
+                      setScreen('join')
+                    }}
+                    className="w-full flex justify-between items-center bg-white/5 hover:bg-white/10 border border-white/10 hover:border-yellow-500/40 rounded-xl p-4 transition-all text-left nexus-fade-up"
+                    style={{ animationDelay: `${i * 45}ms` }}
+                  >
+                    <div>
+                      <p className="font-black text-white tracking-wider">{r.code}</p>
+                      <p className="text-[11px] text-zinc-500">
+                        {r.status === 'lobby' ? '⏳ Ожидание игроков' : '🎮 Игра идёт'}
+                      </p>
+                    </div>
+                    <div className="text-right">
+                      <p className="text-lg font-black text-yellow-500">{r.playerCount}</p>
+                      <p className="text-[9px] text-zinc-600 uppercase font-bold">игроков</p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <p className="text-[10px] text-zinc-600 text-center mt-5">
+              Нажмите комнату, чтобы войти — код подставится автоматически
+            </p>
           </div>
         )}
 

@@ -9,8 +9,8 @@ interface Props {
 export function CapturePanel({ capturePanel, onCapture, onClose }: Props) {
   if (!capturePanel) return null
   return (
-    <div className="fixed inset-0 bg-black/50 z-[200] flex justify-end" onClick={onClose}>
-      <div className="w-96 bg-[#12161c] border-l border-zinc-800 h-full p-6 animate-in slide-in-from-right" onClick={e => e.stopPropagation()}>
+    <div className="fixed inset-0 bg-black/50 nexus-backdrop z-[200] flex justify-end" onClick={onClose}>
+      <div className="w-96 bg-[#12161c] border-l border-zinc-800 h-full p-6 nexus-slide-in" onClick={e => e.stopPropagation()}>
         <div className="flex justify-between items-center mb-6">
           <h2 className="text-xl font-black text-red-400">⚔️ Захват территории</h2>
           <button onClick={onClose} className="text-zinc-500 hover:text-white text-xl">✕</button>

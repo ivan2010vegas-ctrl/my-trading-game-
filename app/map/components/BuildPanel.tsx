@@ -9,6 +9,8 @@ interface Props {
   buildCount: number
   buildTab: string
   buildingsForTab: any[]
+  /** Сколько зданий уже стоит на этом гексе (лимит 6) */
+  hexBuildingsCount?: number
   onClose: () => void
   onSetBuildCount: (n: number) => void
   onSetBuildTab: (tab: 'military' | 'infrastructure' | 'industry') => void
@@ -17,17 +19,19 @@ interface Props {
 
 export function BuildPanel({
   buildPanel, dispPlayer, myResources, buildCount, buildTab,
-  buildingsForTab, onClose, onSetBuildCount, onSetBuildTab, onBuild
+  buildingsForTab, hexBuildingsCount = 0,
+  onClose, onSetBuildCount, onSetBuildTab, onBuild
 }: Props) {
   const [selectedBuilding, setSelectedBuilding] = useState<any>(null)
 
   if (!buildPanel) return null
 
-  const existingBuildingsCount = 0
+  // Реальное число зданий на гексе (раньше было захардкожено 0)
+  const existingBuildingsCount = hexBuildingsCount
 
   return (
-    <div className="fixed inset-0 bg-black/70 z-[200] flex justify-end backdrop-blur-sm" onClick={onClose}>
-      <div className="w-[480px] bg-gradient-to-b from-[#1a1f2a] to-[#0f1219] border-l border-zinc-700/50 h-full flex flex-col" onClick={e => e.stopPropagation()}>
+    <div className="fixed inset-0 bg-black/70 nexus-backdrop z-[200] flex justify-end backdrop-blur-sm" onClick={onClose}>
+      <div className="w-[480px] bg-gradient-to-b from-[#1a1f2a] to-[#0f1219] border-l border-zinc-700/50 h-full flex flex-col nexus-slide-in" onClick={e => e.stopPropagation()}>
         
         {/* ФИКСИРОВАННАЯ ШАПКА - всегда сверху */}
         <div className="flex-shrink-0 bg-gradient-to-r from-[#1e2430] to-[#14181f] border-b border-zinc-700/50 p-6">
@@ -208,7 +212,20 @@ export function BuildPanel({
                             +{bt.produceAmount} {RESOURCE_ICONS[bt.produces] || bt.produces}/мин
                           </span>
                         )}
+                        {/* ВАЖНО: малый бизнес требует детали — без них
+                            доход падает пропорционально нехватке */}
+                        {bt.id === 'small_business' && (
+                          <span className="text-amber-400 bg-amber-900/20 px-2 py-0.5 rounded-full">
+                            ⚙️ −2 детали/мин
+                          </span>
+                        )}
                       </div>
+
+                      {bt.id === 'small_business' && (
+                        <p className="text-[9px] text-amber-500/80 mt-1">
+                          Требует детали с завода. Без них доход падает.
+                        </p>
+                      )}
                     </div>
                   </div>
                 </button>

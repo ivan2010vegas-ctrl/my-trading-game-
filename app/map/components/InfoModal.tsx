@@ -12,8 +12,8 @@ export function InfoModal({ infoModal, getBs, getR, onClose }: Props) {
   if (!infoModal) return null
 
   return (
-    <div className="fixed inset-0 bg-black/80 flex items-center justify-center z-[200]">
-      <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl animate-in zoom-in-95">
+    <div className="fixed inset-0 bg-black/80 nexus-backdrop flex items-center justify-center z-[200]">
+      <div className="bg-[#12161c] border border-zinc-800 rounded-3xl p-8 max-w-sm w-full mx-4 shadow-2xl nexus-fade-up-95 nexus-fade-up">
         <h2 className="text-xl font-black text-white mb-4">ℹ️ Информация</h2>
         {infoModal.terr ? (
           <div className="space-y-3">
