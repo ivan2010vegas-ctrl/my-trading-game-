@@ -2,6 +2,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react'
 import { createClient } from '@supabase/supabase-js'
 import Link from 'next/link'
+import { toast } from '../components/Notifications'
 import { loadWallet, changeBalance } from '@/lib/wallet'
 
 const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!)
@@ -354,7 +355,7 @@ const createCurrency = async () => {
   const { data: existing } = await sb.from('custom_currencies')
     .select('id').eq('owner_id', player.id).eq('is_active', true).maybeSingle()
   if (existing) {
-    alert('❌ У вас уже есть активная валюта. Сначала удалите или деактивируйте её.')
+    toast.warning('У вас уже есть активная валюта. Сначала удалите или деактивируйте её.')
     setCreating(false)
     return
   }
@@ -364,7 +365,7 @@ const createCurrency = async () => {
   const costUSD = Math.round(supply * rate * 100) / 100 // стоимость эмиссии в USD
 
   if (player.balance < costUSD) {
-    alert(`❌ Недостаточно средств! Нужно $${costUSD.toLocaleString()}, у вас $${player.balance.toLocaleString()}`)
+    toast.error(`Недостаточно средств! Нужно $${costUSD.toLocaleString()}, у вас $${player.balance.toLocaleString()}`)
     setCreating(false)
     return
   }
@@ -382,7 +383,7 @@ const createCurrency = async () => {
   }]).select().single()
 
   if (error) {
-    alert('Ошибка: ' + error.message)
+    toast.error('Ошибка: ' + error.message)
     setCreating(false)
     return
   }

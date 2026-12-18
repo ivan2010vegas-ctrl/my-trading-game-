@@ -4,6 +4,7 @@ import { useEffect, useState, useRef } from 'react'
 import { createClient } from '@supabase/supabase-js'
 import Link from 'next/link'
 import FloatingChat from '../components/FloatingChat'
+import { toast } from '../components/Notifications'
 import { loadWallet, changeBalance, changeBalanceOf } from '@/lib/wallet'
 import { MarketLogin } from './MarketLogin'
 
@@ -552,7 +553,7 @@ export default function Home() {
   // ========== Покупка акций ==========
   const openBuyModal = (s: any) => {
     if (!player) return
-    if (isOwn(s)) return alert('Нельзя купить свою!')
+    if (isOwn(s)) return toast.warning('Нельзя купить свою акцию!')
     setBuyModal({ stock: s, qty: 1 })
   }
 
@@ -570,16 +571,16 @@ export default function Home() {
 
     if (isCustomCur) {
       const h = myHoldings.find((h: any) => h.custom_currencies?.ticker === player.preferred_currency)
-      if (!h) return alert('Валюта не найдена!')
+      if (!h) return toast.error('Валюта не найдена!')
       const needed = fromUSD(totalUSD, h.custom_currencies.current_rate)
-      if (h.amount < needed) return alert(`Нужно ${needed} ${player.preferred_currency}, у вас ${h.amount}`)
+      if (h.amount < needed) return toast.error(`Нужно ${needed} ${player.preferred_currency}, у вас ${h.amount}`)
       await sb.from('currency_holdings').update({ amount: h.amount - needed }).eq('id', h.id)
       if (stock.owner_id) {
         // Продавцу — за вычетом комиссии (она сгорает)
         await changeBalanceOf(stock.owner_id, toSeller)
       }
     } else {
-      if (player.balance < totalUSD) return alert(`Нужно $${totalUSD}`)
+      if (player.balance < totalUSD) return toast.error(`Нужно $${totalUSD}`)
       // Списываем через общий кошелёк (карта + биржа)
       await changeBalance(-totalUSD)
       if (stock.owner_id) {
@@ -638,7 +639,7 @@ export default function Home() {
   const executeSell = async () => {
     if (!sellModal || !player) return
     const { item, qty } = sellModal
-    if (qty > item.quantity) return alert(`У вас только ${item.quantity} акций`)
+    if (qty > item.quantity) return toast.error(`У вас только ${item.quantity} акций`)
     const totalUSD = item.stocks.price * qty
 
     // Начисляем через общий кошелёк (карта + биржа)
@@ -676,12 +677,12 @@ export default function Home() {
   const handleCreateStock = async (e: any) => {
     e.preventDefault()
     const price = parseInt(stockPrice)
-    if (!stockName || isNaN(price)) return alert('Заполните все поля!')
+    if (!stockName || isNaN(price)) return toast.warning('Заполните все поля!')
     // Цена должна быть положительной: при отрицательной цене
     // changeBalance(-price) НАЧИСЛЯЛ деньги вместо списания.
-    if (price <= 0) return alert('Цена акции должна быть больше нуля!')
-    if (price > 10_000_000) return alert('Слишком большая цена акции.')
-    if (player.balance < price) return alert(`Нужно $${price}`)
+    if (price <= 0) return toast.error('Цена акции должна быть больше нуля!')
+    if (price > 10_000_000) return toast.error('Слишком большая цена акции.')
+    if (player.balance < price) return toast.error(`Нужно $${price}`)
     const { error, data: ns } = await sb
       .from('stocks')
       .insert([
@@ -699,7 +700,7 @@ export default function Home() {
       ])
       .select()
       .single()
-    if (error) return alert('Ошибка: ' + error.message)
+    if (error) return toast.error('Ошибка: ' + error.message)
     // Через общий кошелёк, иначе деньги разойдутся с картой
     await changeBalance(-price)
     if (withDiv && ns) {
@@ -731,7 +732,7 @@ export default function Home() {
     const amount = parseFloat(currencyBuyAmt)
     if (isNaN(amount) || amount <= 0) return
     const cost = toUSD(amount, cur.current_rate)
-    if (player.balance < cost) return alert(`Нужно $${cost}!`)
+    if (player.balance < cost) return toast.error(`Нужно $${cost}!`)
 
     // Через общий кошелёк, иначе деньги разойдутся с картой
     await changeBalance(-cost)

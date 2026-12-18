@@ -4,6 +4,7 @@ import { useEffect, useState, useRef, useCallback } from 'react'
 import { createClient } from '@supabase/supabase-js'
 import Link from 'next/link'
 import { useParams } from 'next/navigation'
+import { toast } from '../../components/Notifications'
 import { COMMODITIES, formatPrice } from '@/lib/commodities'
 import { loadWallet, changeBalance } from '@/lib/wallet'
 import { loadPayCurrencies, usdToCurrency, payWith, type CurrencyOption } from '@/lib/pay'
@@ -241,12 +242,12 @@ export default function CommodityDetailPage() {
       if (tradeMode === 'buy') {
         // Оплата выбранной валютой (USD или своя валюта по курсу)
         const cur = payCurrencies.find(p => p.code === payWith_) || payCurrencies[0]
-        if (!cur) { setLoading(false); return alert('Не найдена валюта для оплаты') }
+        if (!cur) { setLoading(false); return toast.error('Не найдена валюта для оплаты') }
         if (cur.code === 'USD' && player.balance < total) {
-          setLoading(false); return alert(`Нужно $${total.toFixed(2)}, у вас $${player.balance.toFixed(2)}`)
+          setLoading(false); return toast.error(`Нужно $${total.toFixed(2)}, у вас $${player.balance.toFixed(2)}`)
         }
         const pay = await payWith(total, cur)
-        if (!pay.ok) { setLoading(false); return alert(pay.error || 'Не удалось оплатить') }
+        if (!pay.ok) { setLoading(false); return toast.error(pay.error || 'Не удалось оплатить') }
         if (myHolding) {
           const nQ = myHolding.quantity + qty
           const nA = Math.round(((myHolding.avg_buy_price * myHolding.quantity) + total) / nQ * 100) / 100
@@ -261,9 +262,9 @@ export default function CommodityDetailPage() {
         await sb.from('commodity_prices').insert([{ commodity_id: c.id, price: newP, change_percent: Math.round(imp * 10000) / 100 }])
         await sb.from('commodity_transactions').insert([{ user_id: player.id, commodity_id: c.id, transaction_type: 'buy', quantity: qty, price_per_unit: price, total_amount: total, price_impact: Math.round(imp * 10000) / 100 }])
       } else {
-        if (!myHolding || myHolding.quantity < qty) { setLoading(false); return alert('Недостаточно товара!') }
+        if (!myHolding || myHolding.quantity < qty) { setLoading(false); return toast.error('Недостаточно товара!') }
         const nb = await changeBalance(total)
-        if (nb === null) { setLoading(false); return alert('Не удалось начислить деньги') }
+        if (nb === null) { setLoading(false); return toast.error('Не удалось начислить деньги') }
         const nQ = Math.round((myHolding.quantity - qty) * 1000) / 1000
         if (nQ <= 0) await sb.from('commodity_holdings').delete().eq('id', myHolding.id)
         else await sb.from('commodity_holdings').update({ quantity: nQ, updated_at: new Date().toISOString() }).eq('id', myHolding.id)
@@ -275,7 +276,7 @@ export default function CommodityDetailPage() {
       }
       setTradeMode(null); setTradeQty('')
       await fetchPlayer(); await loadHistory()
-    } catch (err) { alert('Ошибка: ' + err) }
+    } catch (err) { toast.error('Ошибка: ' + err) }
     setLoading(false)
   }
 

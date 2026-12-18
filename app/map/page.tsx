@@ -4,6 +4,7 @@ import { createClient } from '@supabase/supabase-js'
 import Link from 'next/link'
 import FloatingChat from '../components/FloatingChat'
 import EventLog from '../components/EventLog'
+import { notify, toast, confirmDialog } from '../components/Notifications'
 import { TankIcon } from './components/TankIcon'
 import { CityBuildings } from './components/CityBuildings'
 import { CityRoads } from './components/CityRoads'
@@ -169,6 +170,7 @@ export default function MapPage() {
   // Серверный справочник цен (building_costs) — источник истины для цен зданий
   const [serverCosts, setServerCosts]   = useState<BuildingCostRow[] | null>(null)
   const buildBusy = useRef(false)
+  const [buildingInFlight, setBuildingInFlight] = useState<string | null>(null)
   // true, если у комнаты нет карты (раньше из-за этого клиент уходил в бесконечный цикл запросов)
   const [terrainMissing, setTerrainMissing] = useState(false)
 
@@ -245,7 +247,7 @@ export default function MapPage() {
   const doUpgrade = async (building: any) => {
     if (!myGP || building.owner_id !== myGP.id) {
       sfx.error()
-      alert('Это не ваше здание!')
+      toast.error('Это не ваше здание!')
       return
     }
     const bt = buildingTypes.find(t => t.id === building.building_type)
@@ -254,7 +256,7 @@ export default function MapPage() {
     const currentLevel = building.level || 1
     if (currentLevel >= 3) {
       sfx.error()
-      alert('Максимальный уровень здания — 3')
+      toast.warning('Максимальный уровень здания — 3')
       return
     }
 
@@ -272,7 +274,7 @@ export default function MapPage() {
         (cp.energy_reserve || 0) < upgradeCost.energy ||
         (cp.money || 0) < upgradeCost.money) {
       sfx.error()
-      alert('Недостаточно ресурсов для улучшения!')
+      toast.error('Недостаточно ресурсов для улучшения!')
       return
     }
 
@@ -284,7 +286,7 @@ export default function MapPage() {
       d_energy: upgradeCost.energy,
     })
     if (paidUp !== true) {
-      sfx.error(); alert('Недостаточно ресурсов для улучшения!'); return
+      sfx.error(); toast.error('Недостаточно ресурсов для улучшения!'); return
     }
 
     // Повышаем уровень здания
@@ -691,7 +693,7 @@ export default function MapPage() {
         const targetTerr = getT(col, row)
         if (!targetTerr || targetTerr.owner_id === myGP?.id) {
           sfx.error()
-          alert('Цель должна быть вражеской территорией!')
+          toast.error('Цель должна быть вражеской территорией!')
           return
         }
 
@@ -731,7 +733,7 @@ export default function MapPage() {
         }, 600)
       } else {
         sfx.error()
-        alert('Танк может стрелять только по соседнему гексу!')
+        toast.error('Танк может стрелять только по соседнему гексу!')
       }
       return
     }
@@ -740,13 +742,13 @@ export default function MapPage() {
       if (terr && terr.owner_id === myGP?.id) {
         sb.from('map_tanks').update({hex_x:col,hex_y:row}).eq('id',selectedTank.id).then(()=>{ fetchAll(); addLog(`🛡️ Танк перемещён на (${col},${row})`) })
         setTankMoveMode(false); setSelectedTank(null)
-      } else { sfx.error(); alert('Танк может двигаться только по своим гексам!') }
+      } else { sfx.error(); toast.error('Танк может двигаться только по своим гексам!') }
       return
     }
 
     if (rocketMode && rocketSrc) {
       const targetTerr = getT(col,row)
-      if (!targetTerr || targetTerr.owner_id === myGP?.id) { sfx.error(); alert('Выберите территорию врага!'); return }
+      if (!targetTerr || targetTerr.owner_id === myGP?.id) { sfx.error(); toast.error('Выберите территорию врага!'); return }
       setRocketTarget({col,row})
       return
     }
@@ -757,18 +759,24 @@ export default function MapPage() {
       // снести чужие земли вместе со зданиями.
       if (!myGP?.is_admin) {
         sfx.error()
-        alert('❌ Удалять территории может только администратор.')
+        toast.error('Удалять территории может только администратор.')
         setDeleteMode(false)
         return
       }
-      if (!confirm(`Удалить территорию (${col},${row}) вместе со зданиями?`)) return
+      const okDel = await confirmDialog({
+        title: 'Удаление территории',
+        message: `Удалить территорию (${col},${row}) вместе со зданиями?`,
+        confirmText: 'Удалить',
+        danger: true,
+      })
+      if (!okDel) return
 
       // Сначала здания, потом территорию; ошибки проверяем,
       // иначе лог сообщал бы об удалении, которого не было.
       const { error: bErr } = await sb.from('buildings').delete().eq('territory_id', terr.id)
-      if (bErr) { sfx.error(); alert('Ошибка удаления зданий: ' + bErr.message); return }
+      if (bErr) { sfx.error(); toast.error('Ошибка удаления зданий: ' + bErr.message); return }
       const { error: tErr } = await sb.from('territories').delete().eq('id', terr.id)
-      if (tErr) { sfx.error(); alert('Ошибка удаления территории: ' + tErr.message); return }
+      if (tErr) { sfx.error(); toast.error('Ошибка удаления территории: ' + tErr.message); return }
 
       await recalculateAllStability()
       addLog(`🗑 Территория (${col},${row}) удалена`)
@@ -782,7 +790,7 @@ export default function MapPage() {
         if (!player) return
         // ── Ограничения расширения ──
         const check = canCapture(col, row, { expand: true })
-        if (!check.ok) { sfx.error(); alert('❌ ' + check.reason); return }
+        if (!check.ok) { sfx.error(); toast.error(check.reason || 'Невозможно расшириться'); return }
         sfx.expand()
 
         // ОДНА серверная операция: списание денег и солдата + занятие гекса.
@@ -795,7 +803,7 @@ export default function MapPage() {
         const playerId = myPlayerId()
         if (!playerId) {
           sfx.error()
-          alert('Не найден ID вашего государства. Вернитесь в лобби и войдите в комнату заново.')
+          toast.error('Не найден ID вашего государства. Вернитесь в лобби и войдите в комнату заново.')
           return
         }
         const { data: claimRes, error: claimErr } = await sb.rpc('claim_territory', {
@@ -808,12 +816,12 @@ export default function MapPage() {
 
         if (claimErr) {
           sfx.error()
-          alert(rpcErrorText('Ошибка расширения', claimErr.message))
+          notify(rpcErrorText('Ошибка расширения', claimErr.message))
           return
         }
         if (!(claimRes as any)?.ok) {
           sfx.error()
-          alert(claimFailText((claimRes as any)?.reason, 'расширения'))
+          notify(claimFailText((claimRes as any)?.reason, 'расширения'))
           fetchAll()
           return
         }
@@ -835,8 +843,15 @@ export default function MapPage() {
   const ctxDo = (action:string) => {
     const {col,row,terr} = ctxMenu; setCtxMenu(null)
     if(action==='info')   { sfx.select(); setInfoModal({col,row,terr,player:terr?getP(terr.owner_id):null}) }
-    if(action==='build')  { if(terr){ if(!myGP||terr.owner_id!==myGP.id){sfx.error();alert('Только на своих территориях!');return}; sfx.select(); setBuildPanel({col,row,terr}) } }
-    if(action==='expand') { if(terr&&terr.owner_id===myGP?.id){sfx.select();setExpandMode(true);setExpandId(terr.owner_id)}else{sfx.error();alert('Только со своей территории!')} }
+    if(action==='build')  {
+      if(terr){
+        if(!myGP||terr.owner_id!==myGP.id){sfx.error();toast.error('Только на своих территориях!');return}
+        const freeOnHex = Math.max(0, 6 - getBs(col,row).length)
+        if(freeOnHex >= 1) setBuildCount(prev => Math.min(prev, freeOnHex))
+        sfx.select(); setBuildPanel({col,row,terr})
+      }
+    }
+    if(action==='expand') { if(terr&&terr.owner_id===myGP?.id){sfx.select();setExpandMode(true);setExpandId(terr.owner_id)}else{sfx.error();toast.error('Только со своей территории!')} }
     if(action==='create') { sfx.select(); setCreateModal({col,row}) }
     if(action==='diplo')  { if(terr){sfx.select();setDipModal({col,row,terr,player:getP(terr.owner_id)})} }
     if(action==='resource'){ setResourceModal({col,row}) }
@@ -883,10 +898,10 @@ export default function MapPage() {
     const cp = players.find(p => p.id === myGP.id) || myGP
 
     if (territories.some(t => t.owner_id === myGP.id)) {
-      sfx.error(); alert('Государство уже основано! Используйте «Расширить» или «Захватить».')
+      sfx.error(); toast.warning('Государство уже основано! Используйте «Расширить» или «Захватить».')
       setCreateModal(null); return
     }
-    if ((cp.money || 0) < 500) { sfx.error(); alert('Нужно 500$'); return }
+    if ((cp.money || 0) < 500) { sfx.error(); toast.error('Нужно 500$'); return }
 
     // Списываем деньги АТОМАРНО — защита от двойного клика
     // ОДНА серверная операция: списание 500$ + основание государства.
@@ -896,7 +911,7 @@ export default function MapPage() {
     const playerId = myPlayerId()
     if (!playerId) {
       sfx.error()
-      alert('Не найден ID вашего государства. Вернитесь в лобби и войдите в комнату заново.')
+      toast.error('Не найден ID вашего государства. Вернитесь в лобби и войдите в комнату заново.')
       return
     }
 
@@ -910,12 +925,12 @@ export default function MapPage() {
     })
 
     if (foundErr) {
-      sfx.error(); alert(rpcErrorText('Ошибка основания', foundErr.message))
+      sfx.error(); notify(rpcErrorText('Ошибка основания', foundErr.message))
       setCreateModal(null); fetchAll(); return
     }
     if (!(foundRes as any)?.ok) {
       sfx.error()
-      alert(claimFailText((foundRes as any)?.reason, 'основания'))
+      notify(claimFailText((foundRes as any)?.reason, 'основания'))
       setCreateModal(null); fetchAll(); return
     }
 
@@ -929,19 +944,31 @@ export default function MapPage() {
     if(!buildPanel) return
     if(buildBusy.current) return   // защита от двойного клика
     buildBusy.current = true
-    try { await doBuildInner(bt) } finally { buildBusy.current = false }
+    setBuildingInFlight(bt.id)
+    try {
+      await doBuildInner(bt)
+    } finally {
+      buildBusy.current = false
+      setBuildingInFlight(null)
+    }
   }
 
   const doBuildInner = async (bt: typeof BUILDING_TYPES[0]) => {
     if(!buildPanel) return
-    if(!myGP||buildPanel.terr.owner_id!==myGP.id){ sfx.error(); alert('Только на своих территориях!'); return }
+    if(!myGP||buildPanel.terr.owner_id!==myGP.id){ sfx.error(); toast.error('Только на своих территориях!'); return }
+    const existingOnHex = getBs(buildPanel.col, buildPanel.row).length
+    if(existingOnHex + buildCount > 6){
+      sfx.error()
+      toast.warning(`На гексе уже ${existingOnHex} из 6 зданий.`)
+      return
+    }
     const cp = players.find(p=>p.id===myGP.id)||myGP
     const totalBricks = bt.costBricks * buildCount
     const totalSteel  = bt.costSteel  * buildCount
     const totalEnergy = bt.costEnergy * buildCount
     const totalMoney  = bt.costMoney  * buildCount
     if((cp.bricks_reserve||0)<totalBricks||(cp.steel_reserve||0)<totalSteel||(cp.energy_reserve||0)<totalEnergy||(cp.money||0)<totalMoney){
-      sfx.error(); alert(`Недостаточно ресурсов для ${buildCount} зданий!`); return
+      sfx.error(); toast.error(`Недостаточно ресурсов для ${buildCount} зданий!`); return
     }
     // Массив для вставки больше не нужен: постройку делает серверная
     // функция build_structures — она сама берёт цены из справочника.
@@ -966,12 +993,12 @@ export default function MapPage() {
     })
     if (buildErr) {
       console.error('Build error:', buildErr)
-      sfx.error(); alert(rpcErrorText('Ошибка постройки', buildErr.message))
+      sfx.error(); notify(rpcErrorText('Ошибка постройки', buildErr.message))
       fetchAll(); return
     }
     if (!(buildRes as any)?.ok) {
       sfx.error()
-      alert(buildFailText(buildRes))
+      notify(buildFailText(buildRes))
       fetchAll(); return
     }
 
@@ -979,6 +1006,7 @@ export default function MapPage() {
     // (внутри build_structures) — клиент больше не пишет их напрямую.
     const newStab = Number((buildRes as any)?.stability ?? 0)
     sfx.build(); setBuildPanel(null); fetchAll()
+    toast.success(`Построено ×${buildCount} ${bt.label} (стаб. ${newStab}%)`)
     addLog(`🏗️ ×${buildCount} ${bt.label} на (${buildPanel.col},${buildPanel.row}) — стаб.${newStab}%`)
     addEvent('success', '🏗️ Постройка', `Построено ×${buildCount} ${bt.label} на (${buildPanel.col},${buildPanel.row})`, { col: buildPanel.col, row: buildPanel.row, building: bt.id, count: buildCount })
   }
@@ -989,16 +1017,16 @@ export default function MapPage() {
     const cp = players.find(p=>p.id===myGP.id)||myGP
 
     const fortOnTarget = getBs(col,row).find(b=>b.building_type==='fortification')
-    if(fortOnTarget){ sfx.error(); alert('❌ На этом гексе стоит укрепление! Используйте танк для прорыва.'); setCapturePanel(null); return }
+    if(fortOnTarget){ sfx.error(); toast.warning('На этом гексе стоит укрепление! Используйте танк для прорыва.'); setCapturePanel(null); return }
 
     // ── Ограничения захвата ──
     const check = canCapture(col,row)
-    if(!check.ok){ sfx.error(); alert('❌ ' + check.reason); return }
+    if(!check.ok){ sfx.error(); toast.error(check.reason || 'Невозможно захватить'); return }
 
     const costMoney    = 800
     const costSoldiers = CAPTURE_MIN_SOLDIERS
     if((cp.money||0)<costMoney||(cp.soldiers||0)<costSoldiers){
-      sfx.error(); alert(`Для захвата нужно ${costMoney}$ и ${costSoldiers} солдат.`); return
+      sfx.error(); toast.error(`Для захвата нужно ${costMoney}$ и ${costSoldiers} солдат.`); return
     }
 
     // Захватываем только если гекс всё ещё чужой.
@@ -1010,9 +1038,9 @@ export default function MapPage() {
       .neq('owner_id', myGP.id)     // не свой — иначе захват самого себя
       .select()
 
-    if (capErr) { sfx.error(); alert('Ошибка захвата: ' + capErr.message); return }
+    if (capErr) { sfx.error(); toast.error('Ошибка захвата: ' + capErr.message); return }
     if (!taken || taken.length === 0) {
-      sfx.error(); alert('❌ Гекс уже занят или больше не доступен — обновите карту.')
+      sfx.error(); toast.warning('Гекс уже занят или больше не доступен — обновите карту.')
       setCapturePanel(null); fetchAll(); return
     }
 
@@ -1026,7 +1054,7 @@ export default function MapPage() {
     if (capPayErr || paidCap !== true) {
       // Не хватило средств — возвращаем гекс прежнему владельцу
       sfx.error()
-      alert(capPayErr && /function|schema cache/i.test(capPayErr.message)
+      notify(capPayErr && /function|schema cache/i.test(capPayErr.message)
         ? '⚠ База не обновлена: запустите supabase-setup-all.sql'
         : '❌ Недостаточно денег или солдат для захвата.')
       await sb.from('territories').update({ owner_id: terr.owner_id }).eq('id', terr.id)
@@ -1050,7 +1078,7 @@ export default function MapPage() {
     // Проверяем ошибку тоже — иначе при сбое ракета улетала бесплатно
     if (spentErr || spent !== true) {
       sfx.error()
-      alert(spentErr && /function|schema cache/i.test(spentErr.message)
+      notify(spentErr && /function|schema cache/i.test(spentErr.message)
         ? '⚠ База не обновлена: запустите supabase-setup-all.sql'
         : 'Нет готовых ракет!')
       return
@@ -1090,7 +1118,7 @@ export default function MapPage() {
     // обходил лимит (оба вызова видели старое число).
     const { data: freshTanks } = await sb.from('map_tanks').select('id').eq('owner_id', myGP.id)
     const myTanksCount = freshTanks?.length || 0
-    if(myTanksCount>=5){ sfx.error(); alert('Максимум 5 танков на карте!'); return }
+    if(myTanksCount>=5){ sfx.error(); toast.warning('Максимум 5 танков на карте!'); return }
 
     // ОДНА серверная операция: списание танка из резерва + вывод на карту.
     // Раньше при ошибке вставки клиент просил вернуть танк — и мог
@@ -1098,11 +1126,11 @@ export default function MapPage() {
     const { data: tankRes, error: tankErr } = await sb.rpc('place_tank', {
       p_hex_x: tankPanel.col, p_hex_y: tankPanel.row, p_player_id: myPlayerId(),
     })
-    if (tankErr) { sfx.error(); alert(rpcErrorText('Не удалось вывести танк', tankErr.message)); return }
+    if (tankErr) { sfx.error(); notify(rpcErrorText('Не удалось вывести танк', tankErr.message)); return }
     if (!(tankRes as any)?.ok) {
       sfx.error()
       const reason = (tankRes as any)?.reason
-      alert(reason === 'limit'      ? 'Максимум 5 танков на карте!'
+      toast.error(reason === 'limit'      ? 'Максимум 5 танков на карте!'
           : reason === 'no_factory' ? 'На этом гексе нет завода танков.'
           : reason === 'not_owner'  ? 'Это не ваша территория.'
           : 'Нет готовых танков!')
@@ -1158,7 +1186,7 @@ export default function MapPage() {
     // а сырьё (бетон, сталь, энергия, бомбы, детали) остаётся на складе.
     if (tax <= 0) {
       sfx.error()
-      alert('Налогов пока нет — сумма собирается со временем.')
+      toast.info('Налогов пока нет — сумма собирается со временем.')
       return
     }
 
@@ -1171,18 +1199,19 @@ export default function MapPage() {
     const { data: collectRes, error: colErr } = await sb.rpc('collect_my_taxes', { p_player_id: myPlayerId() })
     if (colErr) {
       sfx.error()
-      alert(rpcErrorText('Не удалось собрать налоги', colErr.message))
+      notify(rpcErrorText('Не удалось собрать налоги', colErr.message))
       return
     }
     const collected = Number((collectRes as any)?.collected || 0)
     if (!(collectRes as any)?.ok || collected <= 0) {
       sfx.error()
-      alert('Налогов пока нет — сумма собирается со временем.')
+      toast.info('Налогов пока нет — сумма собирается со временем.')
       return
     }
 
     sfx.capture()
     fetchAll()
+    toast.success(`Собраны налоги: +$${collected}`)
     addLog(`💰 Собраны налоги: +${collected}$`)
     addEvent('success', '💰 Налоги собраны', `+${collected}$ в казну`, { amount: collected })
   }
@@ -1266,6 +1295,7 @@ export default function MapPage() {
             buildTab={buildTab}
             buildingsForTab={buildingsForTab}
             hexBuildingsCount={getBs(buildPanel.col, buildPanel.row).length}
+            buildingInFlight={buildingInFlight}
             onClose={() => setBuildPanel(null)}
           onSetBuildCount={setBuildCount}
           onSetBuildTab={setBuildTab}

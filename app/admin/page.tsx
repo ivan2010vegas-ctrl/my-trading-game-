@@ -2,6 +2,7 @@
 import { useEffect, useState } from 'react'
 import { createClient } from '@supabase/supabase-js'
 import Link from 'next/link'
+import { confirmDialog, promptDialog } from '../components/Notifications'
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -150,17 +151,29 @@ export default function AdminPanel() {
     fetchData()
   }
   const deletePlayer = async (id: string, name: string) => {
-    if (!confirm(`Удалить "${name}" и все его данные?`)) return
+    if (!(await confirmDialog({
+      title: 'Удаление игрока',
+      message: `Удалить "${name}" и все его данные?`,
+      confirmText: 'Удалить',
+      danger: true,
+    }))) return
     const { error } = await supabase.rpc('admin_delete_player', { p_player: id })
     if (error) { showToast('❌ ' + error.message); return }
     showToast('🗑 Игрок удалён')
     fetchData()
   }
   const adjustBalance = async (id: string, current: number) => {
-    const val = prompt('Изменить баланс (н-р: 1000 или -500):')
+    const val = await promptDialog({
+      title: 'Изменить баланс',
+      message: `Текущий баланс: $${current}. Введите изменение (например: 1000 или -500):`,
+      placeholder: '1000 или -500',
+      confirmText: 'Применить',
+    })
     if (!val) return
+    const delta = parseInt(val, 10)
+    if (isNaN(delta)) { showToast('❌ Введите целое число'); return }
     const { error } = await supabase.rpc('admin_adjust_money', {
-      p_player: id, p_delta: parseInt(val),
+      p_player: id, p_delta: delta,
     })
     if (error) { showToast('❌ ' + error.message); return }
     fetchData()
@@ -173,7 +186,12 @@ export default function AdminPanel() {
     fetchData()
   }
   const deleteAllTerritories = async (ownerId: string, name: string) => {
-    if (!confirm(`Удалить ВСЕ территории "${name}"?`)) return
+    if (!(await confirmDialog({
+      title: 'Удаление территорий',
+      message: `Удалить ВСЕ территории "${name}"?`,
+      confirmText: 'Удалить все',
+      danger: true,
+    }))) return
     const { error } = await supabase.rpc('admin_delete_territories_of', { p_owner: ownerId })
     if (error) { showToast('❌ ' + error.message); return }
     showToast('🗑 Территории удалены')
@@ -235,7 +253,12 @@ export default function AdminPanel() {
     fetchData()
   }
   const deleteSession = async (id: string) => {
-    if (!confirm('Удалить сессию?')) return
+    if (!(await confirmDialog({
+      title: 'Удаление сессии',
+      message: 'Удалить сессию?',
+      confirmText: 'Удалить',
+      danger: true,
+    }))) return
     const { error } = await supabase.rpc('admin_delete_session', { p_session: id })
     if (error) { showToast('❌ ' + error.message); return }
     fetchData()

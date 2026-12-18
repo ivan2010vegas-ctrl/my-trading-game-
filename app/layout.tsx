@@ -4,6 +4,7 @@ import "./globals.css";
 import GlobalProduction from "./components/GlobalProduction";
 import MarketEngine from "./components/MarketEngine";
 import AuthGate from "./components/AuthGate";
+import NotificationHost from "./components/Notifications";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -36,6 +37,8 @@ export default function RootLayout({
         <MarketEngine />
         {/* Вход в аккаунт гарантирован до загрузки данных страницы */}
         <AuthGate>{children}</AuthGate>
+        {/* Единая система тостов и модальных подтверждений вместо нативных alert/confirm */}
+        <NotificationHost />
       </body>
     </html>
   );
