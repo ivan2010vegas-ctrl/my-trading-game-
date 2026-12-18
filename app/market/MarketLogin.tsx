@@ -111,9 +111,17 @@ export function MarketLogin({ onEnter }: Props) {
 
     if (!data) { setError('Аккаунт не найден'); setBusy(false); return }
     const hash = await hashPassword(pw)
-    if (data.password_hash && data.password_hash !== hash) {
-      setError('Неверный пароль'); setBusy(false); return
-    }
+if (!data.password_hash) {
+  setError('Для этого аккаунта пароль ещё не установлен.')
+  setBusy(false)
+  return
+}
+
+if (data.password_hash !== hash) {
+  setError('Неверный пароль')
+  setBusy(false)
+  return
+}
     localStorage.setItem('selectedPlayerId', data.id)
     onEnter(data.id)
     setBusy(false)

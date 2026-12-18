@@ -39,6 +39,8 @@ export default function TradePage() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
+  // Количество ресурсов, которое покупатель хочет взять из каждого лота.
+  const [buyAmounts, setBuyAmounts] = useState<Record<string, string>>({})
 
   // форма создания лота
   const [selRes, setSelRes] = useState('details')
@@ -46,8 +48,13 @@ export default function TradePage() {
   const [price, setPrice] = useState('')
 
   const load = useCallback(async () => {
-    const uid = await ensureAuth()
-    if (!uid) return
+const uid = await ensureAuth()
+
+if (!uid) {
+  setLoading(false)
+  setMsg('⚠ Не удалось авторизоваться. Обновите страницу.')
+  return
+}
 
     const [{ data: me }, { data: lotRows }] = await Promise.all([
       supabase.rpc('current_player_id'),
@@ -113,18 +120,74 @@ export default function TradePage() {
     load()
   }
 
-  const buyLot = async (lot: Lot, amount?: number) => {
-    const q = amount ?? lot.quantity
-    const total = q * lot.price_per_unit
-    if (myMoney < total) { setMsg(`⚠ Нужно $${total.toFixed(2)}, у вас $${myMoney.toFixed(2)}`); return }
 
-    setBusy(true); setMsg('')
-    const { error } = await supabase.rpc('buy_lot', { p_lot_id: lot.id, p_quantity: q })
-    setBusy(false)
-    if (error) { setMsg('⚠ ' + error.message); return }
-    setMsg(`✅ Куплено ${q} ${R[lot.resource]?.emoji || ''} за $${total.toFixed(2)}`)
-    load()
+const buyLot = async (lot: Lot, amount?: number) => {
+  const available = Number(lot.quantity)
+  const unitPrice = Number(lot.price_per_unit)
+  const q = amount === undefined ? available : amount
+
+  // Проверка количества и цены.
+  if (!Number.isFinite(available) || available <= 0) {
+    setMsg('⚠ Некорректное количество в лоте')
+    return
   }
+
+  if (!Number.isFinite(unitPrice) || unitPrice <= 0) {
+    setMsg('⚠ Некорректная цена лота')
+    return
+  }
+
+  if (!Number.isFinite(q) || q <= 0) {
+    setMsg('⚠ Введите количество больше нуля')
+    return
+  }
+
+  // Поддерживаем до трёх знаков после запятой.
+  if (Math.abs(q - Math.round(q * 1000) / 1000) > 1e-9) {
+    setMsg('⚠ Максимум 3 знака после запятой')
+    return
+  }
+
+  if (q > available + 1e-9) {
+    setMsg(`⚠ В лоте доступно только ${available}`)
+    return
+  }
+
+  const total = Math.round(q * unitPrice * 100) / 100
+
+  if (myMoney + 1e-9 < total) {
+    setMsg(`⚠ Нужно $${total.toFixed(2)}, у вас $${myMoney.toFixed(2)}`)
+    return
+  }
+
+  setBusy(true)
+  setMsg('')
+
+  const { error } = await supabase.rpc('buy_lot', {
+    p_lot_id: lot.id,
+    p_quantity: q,
+  })
+
+  setBusy(false)
+
+  if (error) {
+    console.error('[TRADE] buy_lot:', error)
+    setMsg('⚠ Ошибка покупки: ' + error.message)
+    return
+  }
+
+  setBuyAmounts(prev => ({
+    ...prev,
+    [lot.id]: '',
+  }))
+
+  setMsg(
+    `✅ Куплено ${q} ${R[lot.resource]?.name || 'ресурса'} за $${total.toFixed(2)}`
+  )
+
+  await load()
+}
+
 
   const cancelLot = async (lot: Lot) => {
     setBusy(true); setMsg('')
@@ -257,8 +320,30 @@ export default function TradePage() {
               ) : (
                 <div className="space-y-2">
                   {otherLots.map(l => {
-                    const total = l.quantity * l.price_per_unit
-                    const canAfford = myMoney >= total
+const available = Number(l.quantity) || 0
+const unitPrice = Number(l.price_per_unit) || 0
+
+const total = available * unitPrice
+
+const inputAmount = buyAmounts[l.id] ?? ''
+const requested = Number(inputAmount)
+
+const validAmount =
+  inputAmount.trim() !== '' &&
+  Number.isFinite(requested) &&
+  requested > 0 &&
+  requested <= available + 1e-9
+
+const requestedTotal = validAmount
+  ? Math.round(requested * unitPrice * 100) / 100
+  : 0
+
+const canBuyPartial =
+  validAmount &&
+  requestedTotal > 0 &&
+  myMoney >= requestedTotal
+
+const canBuyAll = myMoney >= total
                     return (
                       <div key={l.id} className="flex justify-between items-center bg-[#1e2329] rounded-xl p-3 flex-wrap gap-2">
                         <div className="flex-1 min-w-[180px]">
@@ -272,13 +357,65 @@ export default function TradePage() {
                             <span className="text-amber-400 font-bold">${l.price_per_unit}/ед</span>
                           </p>
                         </div>
-                        <div className="text-right">
-                          <p className="text-xs text-zinc-500 mb-1">Всё: <span className="text-white font-bold">${total.toFixed(2)}</span></p>
-                          <button onClick={() => buyLot(l)} disabled={busy || !canAfford}
-                            className="bg-green-500 hover:bg-green-400 disabled:opacity-40 text-black text-[11px] font-black uppercase px-4 py-2 rounded-lg transition-all">
-                            {canAfford ? 'Купить всё' : 'Не хватает денег'}
-                          </button>
-                        </div>
+
+<div className="w-full md:w-64 space-y-2">
+
+  <div className="flex items-center gap-2">
+    <input
+      type="number"
+      min="0.001"
+      max={available}
+      step="0.001"
+      value={inputAmount}
+      onChange={e =>
+        setBuyAmounts(prev => ({
+          ...prev,
+          [l.id]: e.target.value,
+        }))
+      }
+      placeholder={`Количество (макс. ${available})`}
+      className="w-full min-w-0 bg-black/30 border border-zinc-700 rounded-lg px-3 py-2 text-white font-mono text-sm outline-none focus:border-green-500"
+    />
+
+    <button
+      type="button"
+      onClick={() =>
+        setBuyAmounts(prev => ({
+          ...prev,
+          [l.id]: String(available),
+        }))
+      }
+      className="px-3 py-2 bg-zinc-700 hover:bg-zinc-600 rounded-lg text-xs font-black text-white"
+    >
+      MAX
+    </button>
+  </div>
+
+  <p className="text-xs text-zinc-500 text-right">
+    {validAmount
+      ? `К оплате: $${requestedTotal.toFixed(2)}`
+      : `Весь лот: $${total.toFixed(2)}`}
+  </p>
+
+  <div className="flex gap-2">
+    <button
+      onClick={() => buyLot(l, requested)}
+      disabled={busy || !canBuyPartial}
+      className="flex-1 bg-green-500 hover:bg-green-400 disabled:opacity-30 text-black text-[10px] font-black uppercase px-3 py-2 rounded-lg transition-all"
+    >
+      Купить часть
+    </button>
+
+    <button
+      onClick={() => buyLot(l)}
+      disabled={busy || !canBuyAll}
+      className="flex-1 bg-zinc-700 hover:bg-yellow-500 hover:text-black disabled:opacity-30 text-white text-[10px] font-black uppercase px-3 py-2 rounded-lg transition-all"
+    >
+      Купить всё
+    </button>
+  </div>
+</div>
+
                       </div>
                     )
                   })}

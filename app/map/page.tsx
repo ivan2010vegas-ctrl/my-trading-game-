@@ -12,7 +12,7 @@ import { TankShellAnimation } from './components/TankShellAnimation'
 import {
   SIZE, COLS, ROWS, BUILDING_TYPES, BUILDING_CATEGORIES, INFRA_BUILDING_IDS,
   RESOURCE_ICONS, RESOURCE_TYPES, PLAYER_NAMES, PRESET_COLORS, hexCenter, hexPoints, hexesInRadius,
-  hexDistance, areNeighbors
+  hexDistance, areNeighbors, applyServerCosts, type BuildingCostRow, SERVER_BALANCE, stabilityMult
 } from './constants'
 import { MapHeader } from './components/MapHeader'
 import { ResourcesPanel } from './components/ResourcesPanel'
@@ -73,6 +73,48 @@ const sfx = {
 }
 
 
+// ── Тексты ошибок серверных операций ──
+const DB_NOT_UPDATED = '⚠ База данных не обновлена: выполните supabase-sync-contract.sql в Supabase (SQL Editor).'
+
+/** Превращает сырую ошибку RPC в понятный игроку текст. */
+function rpcErrorText(prefix: string, message: string): string {
+  if (/schema cache|could not find the function|does not exist|permission denied for function/i.test(message)) {
+    return DB_NOT_UPDATED
+  }
+  return `${prefix}: ${message}`
+}
+
+/** Причина отказа claim_territory (основание / расширение). */
+function claimFailText(reason: string | undefined, what: string): string {
+  switch (reason) {
+    case 'occupied':        return '❌ Этот гекс уже занят — выберите другой.'
+    case 'too_far':         return '❌ Слишком далеко от ваших земель (нужно в радиусе 2).'
+    case 'no_settlement':   return '❌ Сначала основайте государство.'
+    case 'already_founded': return '❌ Государство уже основано — используйте «Расширить».'
+    case 'out_of_bounds':   return '❌ Гекс за пределами карты.'
+    case 'no_resources':    return `❌ Недостаточно ресурсов для ${what}: нужно 500$${what === 'расширения' ? ' и 1 солдат' : ''}.`
+    default:                return `❌ Не удалось выполнить действие (${reason || 'неизвестная причина'}).`
+  }
+}
+
+/** Причина отказа build_structures. */
+function buildFailText(res: any): string {
+  switch (res?.reason) {
+    case 'limit':     return `❌ На гексе уже ${res?.have} из 6 зданий.`
+    case 'not_owner': return '❌ Строить можно только на своей территории.'
+    case 'no_resources': {
+      const need = [
+        res?.need_money  > 0 ? `$${res.need_money}`   : '',
+        res?.need_bricks > 0 ? `🧱${res.need_bricks}` : '',
+        res?.need_steel  > 0 ? `🔩${res.need_steel}`  : '',
+        res?.need_energy > 0 ? `⚡${res.need_energy}`  : '',
+      ].filter(Boolean).join('  ')
+      return `❌ Недостаточно ресурсов. Нужно: ${need || '—'}`
+    }
+    default: return `❌ Постройка не удалась (${res?.reason || 'неизвестная причина'}).`
+  }
+}
+
 function RocketAnimation({ from, to, onDone }: { from: {x:number,y:number}; to: {x:number,y:number}; onDone: () => void }) {
   const [progress, setProgress] = useState(0)
   const rafRef = useRef<number | null>(null)
@@ -124,6 +166,11 @@ export default function MapPage() {
   const [diplomacy, setDiplomacy]       = useState<any[]>([])
   const [mapTanks, setMapTanks]         = useState<any[]>([])
   const [logs, setLogs]                 = useState<string[]>([])
+  // Серверный справочник цен (building_costs) — источник истины для цен зданий
+  const [serverCosts, setServerCosts]   = useState<BuildingCostRow[] | null>(null)
+  const buildBusy = useRef(false)
+  // true, если у комнаты нет карты (раньше из-за этого клиент уходил в бесконечный цикл запросов)
+  const [terrainMissing, setTerrainMissing] = useState(false)
 
   // Состояния для истории событий
   const [events, setEvents]             = useState<any[]>([])
@@ -169,14 +216,17 @@ export default function MapPage() {
   const [selPlayer, setSelPlayer] = useState('')
   const [selColor, setSelColor]   = useState('#ef4444')
   const [myGP, setMyGP]           = useState<any>(null)
-  const [timeLeft, setTimeLeft]   = useState(60)
+  const [timeLeft, setTimeLeft]   = useState(-1)   // -1 = тик ещё не наблюдали
+  const lastTickAt   = useRef<number | null>(null)
+  const prevTickSnap = useRef<number[] | null>(null)
   const [soundOn, setSoundOn]     = useState(true)
 
   const [myResources, setMyResources] = useState({
     bricks:0,steel:0,energy:0,bombs:0,details:0,tax:0,population:0,soldiers:0,rockets:0,tanks:0,
     bricksPerCycle:0,steelPerCycle:0,energyPerCycle:0,bombsPerCycle:0,detailsPerCycle:0,
     taxPerCycle:0,popPerCycle:0,soldiersPerCycle:0,rocketsPerCycle:0,tanksPerCycle:0,
-    productionCosts:{bricks:0,steel:0,energy:0}
+    productionCosts:{bricks:0,steel:0,energy:0},
+    businessCount:0, detailsNeed:0, supplyRatio:1, upkeepPerCycle:0, planesPerCycle:0,
   })
   const [bonusSources, setBonusSources] = useState({ brickTerritories:0,steelTerritories:0,energyTerritories:0,energyExtra:0 })
   const [cityAnimCounts, setCityAnimCounts] = useState<Record<string,number>>({})
@@ -186,13 +236,19 @@ export default function MapPage() {
   // Таймеры анимации городов — чтобы очищать их при размонтировании
   const cityTimers = useRef<ReturnType<typeof setTimeout>[]>([])
 
+  // Здания с актуальными (серверными) ценами
+  const buildingTypes = applyServerCosts(BUILDING_TYPES, serverCosts)
+
+  // id игрока для серверных операций: сервер сверяет его с владельцем аккаунта
+  const myPlayerId = (): string | null => myGP?.id || localStorage.getItem('mapPlayerId')
+
   const doUpgrade = async (building: any) => {
     if (!myGP || building.owner_id !== myGP.id) {
       sfx.error()
       alert('Это не ваше здание!')
       return
     }
-    const bt = BUILDING_TYPES.find(t => t.id === building.building_type)
+    const bt = buildingTypes.find(t => t.id === building.building_type)
     if (!bt) return
 
     const currentLevel = building.level || 1
@@ -300,22 +356,8 @@ export default function MapPage() {
     return { ok: true }
   }
 
-  // Генерация ландшафта (горы, лес)
-  const generateTerrain = async () => {
-    // Карта создаётся СЕРВЕРОМ при создании комнаты (триггер trg_session_map).
-    // Клиент только просит дорисовать, если карты почему-то нет.
-    // Раньше клиент генерировал карту сам — теперь это создало бы
-    // общую карту для всех комнат, чего быть не должно.
-    const sid = localStorage.getItem('gameSessionId')
-    if (!sid) { console.warn('Нет активной комнаты — карта не создаётся'); return }
-    const { error: rpcErr } = await sb.rpc('init_session_map', { p_session: sid })
-    if (rpcErr) console.warn('Карта комнаты не инициализирована:', rpcErr.message)
-    fetchAll()
-  }
-
-
   const fetchAll = async () => {
-    const [{ data:t },{ data:p },{ data:b },{ data:hr },{ data:dip },{ data:mt },{ data:terrData }] = await Promise.all([
+    const [{ data:t },{ data:p },{ data:b },{ data:hr },{ data:dip },{ data:mt },{ data:terrData },{ data:costs }] = await Promise.all([
       sb.from('territories').select('*'),
       sb.from('players').select('*'),
       sb.from('buildings').select('*').neq('status','destroyed'),
@@ -323,6 +365,7 @@ export default function MapPage() {
       sb.from('diplomacy').select('*'),
       sb.from('map_tanks').select('*'),
       sb.from('map_terrain').select('*'),
+      sb.from('building_costs').select('*'),
     ])
     if (t) setTerritories(t)
     if (p) { setPlayers(p); setMyGP((prev:any) => prev ? p.find((pl:any)=>pl.id===prev.id)||prev : null) }
@@ -330,12 +373,13 @@ export default function MapPage() {
     if (hr) setHexRes(hr)
     if (dip) setDiplomacy(dip)
     if (mt) setMapTanks(mt)
+    if (costs && costs.length > 0) setServerCosts(costs as BuildingCostRow[])
     if (terrData) {
-      if (terrData.length === 0) {
-        await generateTerrain()
-      } else {
-        setTerrain(terrData)
-      }
+      // Карта создаётся СЕРВЕРОМ. Раньше при пустой карте клиент вызывал
+      // init_session_map (клиенту она недоступна) и тут же снова fetchAll —
+      // бесконечный цикл запросов. Теперь просто показываем понятное сообщение.
+      setTerrainMissing(terrData.length === 0)
+      if (terrData.length > 0) setTerrain(terrData)
     }
   }
 
@@ -528,14 +572,27 @@ export default function MapPage() {
   }
 
   useEffect(() => {
-    // Таймер производства теперь ГЛОБАЛЬНЫЙ (app/components/GlobalProduction.tsx)
-    // и работает на всех страницах. Здесь только показываем обратный отсчёт,
-    // чтобы не начислять ресурсы дважды.
+    // Тик производства ГЛОБАЛЬНЫЙ (app/components/GlobalProduction.tsx, считает сервер).
+    // Здесь только честный обратный отсчёт: считаем от момента, когда мы ПОСЛЕДНИЙ раз
+    // увидели начисление (см. эффект ниже). Пока тика не видели — показываем «—»,
+    // а не выдуманные 60 секунд, как раньше.
     const interval = setInterval(() => {
-      setTimeLeft(prev => (prev <= 1 ? 60 : prev - 1))
+      if (lastTickAt.current === null) { setTimeLeft(-1); return }
+      const elapsed = Math.floor((Date.now() - lastTickAt.current) / 1000)
+      setTimeLeft(Math.max(0, SERVER_BALANCE.TICK_SECONDS - elapsed))
     }, 1000)
     return () => clearInterval(interval)
   }, [])
+
+  // Определяем момент тика по росту ресурсов, которые увеличивает ТОЛЬКО тик
+  // (налоги, население, добыча). Списания (постройка) их лишь уменьшают.
+  useEffect(() => {
+    if (!myGP) return
+    const snap = [myGP.tax_reserve, myGP.population, myGP.bricks_reserve, myGP.steel_reserve, myGP.energy_reserve].map(v => Number(v) || 0)
+    const prev = prevTickSnap.current
+    if (prev && snap.some((v, i) => v > prev[i])) lastTickAt.current = Date.now()
+    prevTickSnap.current = snap
+  }, [myGP])
 
   const updateLocalResources = () => {
     if (!myGP) return
@@ -543,44 +600,71 @@ export default function MapPage() {
     const myTerrs  = territories.filter(t=>t.owner_id===cp.id)
     const myBuilds = buildings.filter(b=>b.owner_id===cp.id&&b.status==='completed')
 
-    let brickBonus=0,steelBonus=0,energyBonus=0,energyExtra=0
-    let brickCount=0,steelCount=0,energyCount=0
+    // ── Зеркало серверного run_economy_tick (см. SERVER_BALANCE в constants.ts) ──
+    const B = SERVER_BALANCE
+    let bricksPerCycle=0, steelPerCycle=0, energyPerCycle=0, taxPerCycle=0
+    let brickCount=0, steelCount=0, energyCount=0
+
+    // 1) база с территорий: зависит от стабильности гекса
     myTerrs.forEach(terr => {
+      const m = stabilityMult(terr.stability || 0)
+      bricksPerCycle += B.TERRITORY_BASE.bricks * m
+      steelPerCycle  += B.TERRITORY_BASE.steel  * m
+      energyPerCycle += B.TERRITORY_BASE.energy * m
+      taxPerCycle    += B.TERRITORY_BASE.tax    * m
+      // 2) месторождение даёт добавку независимо от стабильности
       const res = hexRes.find(r=>r.x===terr.x&&r.y===terr.y)
-      if(res){
-        if(res.resource_type==='bricks'){ brickBonus+=0.15; brickCount++ }
-        if(res.resource_type==='steel') { steelBonus+=0.15; steelCount++ }
-        if(res.resource_type==='energy'){ energyBonus+=0.15; energyExtra+=40; energyCount++ }
-      }
+      if (res?.resource_type==='bricks') { bricksPerCycle += B.DEPOSIT_BONUS.bricks; brickCount++ }
+      if (res?.resource_type==='steel')  { steelPerCycle  += B.DEPOSIT_BONUS.steel;  steelCount++ }
+      if (res?.resource_type==='energy') { energyPerCycle += B.DEPOSIT_BONUS.energy; energyCount++ }
     })
-    setBonusSources({ brickTerritories:brickCount,steelTerritories:steelCount,energyTerritories:energyCount,energyExtra })
+    setBonusSources({
+      brickTerritories: brickCount, steelTerritories: steelCount, energyTerritories: energyCount,
+      energyExtra: energyCount * B.DEPOSIT_BONUS.energy,
+    })
 
-    let bricksPerCycle=100*(1+brickBonus),steelPerCycle=80*(1+steelBonus),energyPerCycle=60*(1+energyBonus)+energyExtra
-    let bombsPerCycle=0,detailsPerCycle=0,taxPerCycle=0,soldiersPerCycle=0,rocketsPerCycle=0,tanksPerCycle=0
-    const productionCosts={bricks:0,steel:0,energy:0}
-
+    // 3) здания (выпуск умножается на уровень)
+    let bombsPerCycle=0, detailsPerCycle=0, soldiersPerCycle=0, rocketsPerCycle=0, tanksPerCycle=0, planesPerCycle=0
+    let businessCount=0, businessTax=0
     myBuilds.forEach(b => {
-      const bt = BUILDING_TYPES.find(t=>t.id===b.building_type)
+      const bt = buildingTypes.find(t=>t.id===b.building_type)
       if(!bt) return
-      if(bt.produces==='bombs')   { bombsPerCycle+=bt.produceAmount;    productionCosts.steel+=150;  productionCosts.energy+=100 }
-      if(bt.produces==='details') { detailsPerCycle+=bt.produceAmount;  productionCosts.bricks+=100; productionCosts.energy+=50  }
-      if(bt.produces==='tax')     { taxPerCycle+=bt.produceAmount }
-      if(bt.produces==='energy')  { energyPerCycle+=bt.produceAmount;   productionCosts.steel+=50;   productionCosts.bricks+=50  }
-      if(bt.produces==='bricks')  { bricksPerCycle+=bt.produceAmount;   productionCosts.steel+=50    }
-      if(bt.produces==='steel')   { steelPerCycle+=bt.produceAmount;    productionCosts.energy+=100; productionCosts.bricks+=100 }
-      if(bt.produces==='soldiers'){ soldiersPerCycle+=bt.produceAmount }
-      if(bt.produces==='rockets') { rocketsPerCycle+=bt.produceAmount  }
-      if(bt.produces==='tanks')   { tanksPerCycle+=bt.produceAmount    }
+      const lvl = b.level || 1
+      const amt = bt.produceAmount * lvl
+      if(bt.produces==='bombs')    bombsPerCycle    += amt
+      if(bt.produces==='details')  detailsPerCycle  += amt
+      if(bt.produces==='energy')   energyPerCycle   += amt
+      if(bt.produces==='bricks')   bricksPerCycle   += amt
+      if(bt.produces==='steel')    steelPerCycle    += amt
+      if(bt.produces==='soldiers') soldiersPerCycle += amt
+      if(bt.produces==='rockets')  rocketsPerCycle  += amt
+      if(bt.produces==='tanks')    tanksPerCycle    += amt
+      if(bt.produces==='planes')   planesPerCycle   += amt
+      if(bt.id==='small_business') { businessCount++; businessTax += amt }
     })
+
+    // 4) малый бизнес приносит налог только за ту часть, что обеспечена деталями
+    //    (запас на складе + то, что завод произведёт в этом тике)
+    const detailsNeed = businessCount * B.DETAILS_PER_BUSINESS
+    const detailsAvail = (cp.details_reserve||0) + detailsPerCycle
+    const supplyRatio = detailsNeed > 0 ? Math.min(1, detailsAvail / detailsNeed) : 1
+    taxPerCycle += Math.round(businessTax * supplyRatio)
+
     const highStabCount = myTerrs.filter(t=>(t.stability||0)>=50).length
-    const popPerCycle = parseFloat((highStabCount*0.05).toFixed(4))
+    const popPerCycle = parseFloat((highStabCount*B.POP_PER_STABLE_HEX).toFixed(4))
+
+    // 5) содержание армии списывается деньгами каждый тик
+    const upkeepPerCycle = (cp.soldiers||0)*B.UPKEEP.soldiers + (cp.tanks||0)*B.UPKEEP.tanks +
+                           (cp.rockets||0)*B.UPKEEP.rockets + (cp.planes||0)*B.UPKEEP.planes
 
     setMyResources({
       bricks:cp.bricks_reserve||0, steel:cp.steel_reserve||0, energy:cp.energy_reserve||0,
       bombs:cp.bombs_reserve||0,   details:cp.details_reserve||0, tax:cp.tax_reserve||0,
       population:cp.population||0, soldiers:cp.soldiers||0, rockets:cp.rockets||0, tanks:cp.tanks||0,
       bricksPerCycle,steelPerCycle,energyPerCycle,bombsPerCycle,detailsPerCycle,
-      taxPerCycle,popPerCycle,soldiersPerCycle,rocketsPerCycle,tanksPerCycle,productionCosts
+      taxPerCycle,popPerCycle,soldiersPerCycle,rocketsPerCycle,tanksPerCycle,
+      productionCosts:{bricks:0,steel:0,energy:0},
+      businessCount, detailsNeed, supplyRatio, upkeepPerCycle, planesPerCycle,
     })
   }
   useEffect(() => { updateLocalResources() },[buildings,territories,hexRes,myGP,players])
@@ -706,37 +790,30 @@ export default function MapPage() {
         // а возврат клиент мог запросить и без ошибки. Теперь при неудаче
         // транзакция откатывается целиком: списывать и возвращать нечего.
 
-// Получаем ID текущего игрока из сохранённой игровой сессии.
-const playerId = localStorage.getItem('mapPlayerId')
-
-// Без ID игрока нельзя выполнять серверную операцию.
-if (!playerId) {
-  sfx.error()
-  alert('Не найден ID вашего государства. Вернитесь в лобби и войдите в комнату заново.')
-  return
-}
-
-// Одна серверная операция:
-// проверка владельца, списание ресурсов и занятие территории.
-const { data: claimRes, error: claimErr } = await sb.rpc('claim_territory', {
-  p_player_id: playerId,
-  p_x: col,
-  p_y: row,
-  p_capital: false,
-  p_soldiers: EXPAND_MIN_SOLDIERS,
-})
+        // Одна серверная операция: проверка владельца и правил (радиус, солдат,
+        // границы карты), списание ресурсов и занятие гекса.
+        const playerId = myPlayerId()
+        if (!playerId) {
+          sfx.error()
+          alert('Не найден ID вашего государства. Вернитесь в лобби и войдите в комнату заново.')
+          return
+        }
+        const { data: claimRes, error: claimErr } = await sb.rpc('claim_territory', {
+          p_player_id: playerId,
+          p_x: col,
+          p_y: row,
+          p_capital: false,
+          p_soldiers: EXPAND_MIN_SOLDIERS,
+        })
 
         if (claimErr) {
           sfx.error()
-          alert('Ошибка расширения: ' + claimErr.message)
+          alert(rpcErrorText('Ошибка расширения', claimErr.message))
           return
         }
         if (!(claimRes as any)?.ok) {
           sfx.error()
-          const reason = (claimRes as any)?.reason
-          alert(reason === 'occupied'
-            ? '❌ Этот гекс уже занят — выберите другой.'
-            : '❌ Недостаточно денег (нужно 500$) или солдат для расширения.')
+          alert(claimFailText((claimRes as any)?.reason, 'расширения'))
           fetchAll()
           return
         }
@@ -797,7 +874,7 @@ const { data: claimRes, error: claimErr } = await sb.rpc('claim_territory', {
     // Бонус выдаёт СЕРВЕР: он сам проверяет, что гекс принадлежит игроку
     // и что на нём есть месторождение. Клиент больше не решает,
     // сколько ресурсов начислить и за что.
-    await sb.rpc('claim_hex_bonus', { p_x: col, p_y: row })
+    await sb.rpc('claim_hex_bonus', { p_x: col, p_y: row, p_player_id: myPlayerId() })
     fetchAll()
   }
 
@@ -816,45 +893,46 @@ const { data: claimRes, error: claimErr } = await sb.rpc('claim_territory', {
     // Раньше при ошибке клиент просил вернуть деньги через add_my_resources —
     // то есть мог попросить возврат и без ошибки.
 
-// Получаем ID игрока, который основывает государство.
-const playerId = localStorage.getItem('mapPlayerId')
+    const playerId = myPlayerId()
+    if (!playerId) {
+      sfx.error()
+      alert('Не найден ID вашего государства. Вернитесь в лобби и войдите в комнату заново.')
+      return
+    }
 
-if (!playerId) {
-  sfx.error()
-  alert('Не найден ID вашего государства. Вернитесь в лобби и войдите в комнату заново.')
-  return
-}
-
-// Сервер самостоятельно проверит владельца,
-// доступность гекса и спишет стоимость основания.
-const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
-  p_player_id: playerId,
-  p_x: createModal.col,
-  p_y: createModal.row,
-  p_capital: true,
-  p_soldiers: 0,
-})
+    // Сервер сам проверит владельца, доступность гекса и спишет стоимость основания.
+    const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
+      p_player_id: playerId,
+      p_x: createModal.col,
+      p_y: createModal.row,
+      p_capital: true,
+      p_soldiers: 0,
+    })
 
     if (foundErr) {
-      sfx.error(); alert('Ошибка основания: ' + foundErr.message)
+      sfx.error(); alert(rpcErrorText('Ошибка основания', foundErr.message))
       setCreateModal(null); fetchAll(); return
     }
     if (!(foundRes as any)?.ok) {
       sfx.error()
-      const reason = (foundRes as any)?.reason
-      alert(reason === 'occupied'
-        ? '❌ Этот гекс уже занял другой игрок — выберите другой.'
-        : 'Недостаточно денег! Нужно 500$')
+      alert(claimFailText((foundRes as any)?.reason, 'основания'))
       setCreateModal(null); fetchAll(); return
     }
 
     const res = getR(createModal.col, createModal.row)
-    if (res) await sb.rpc('claim_hex_bonus', { p_x: createModal.col, p_y: createModal.row })
+    if (res) await sb.rpc('claim_hex_bonus', { p_x: createModal.col, p_y: createModal.row, p_player_id: playerId })
     sfx.capture(); setCreateModal(null); recalculateAllStability()
     addLog(`🎉 Государство основано на (${createModal.col},${createModal.row})`)
   }
 
   const doBuild = async (bt: typeof BUILDING_TYPES[0]) => {
+    if(!buildPanel) return
+    if(buildBusy.current) return   // защита от двойного клика
+    buildBusy.current = true
+    try { await doBuildInner(bt) } finally { buildBusy.current = false }
+  }
+
+  const doBuildInner = async (bt: typeof BUILDING_TYPES[0]) => {
     if(!buildPanel) return
     if(!myGP||buildPanel.terr.owner_id!==myGP.id){ sfx.error(); alert('Только на своих территориях!'); return }
     const cp = players.find(p=>p.id===myGP.id)||myGP
@@ -884,33 +962,22 @@ const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
       p_hex_y: buildPanel.row,
       p_type: bt.id,
       p_count: buildCount,
+      p_player_id: myPlayerId(),
     })
-    if (buildErr && /function|does not exist|schema cache/i.test(buildErr.message)) {
-      sfx.error()
-      alert('⚠ База не обновлена: запустите supabase-economy-security.sql в Supabase (SQL Editor).')
-      return
-    }
     if (buildErr) {
       console.error('Build error:', buildErr)
-      sfx.error(); alert('Ошибка постройки: ' + buildErr.message)
+      sfx.error(); alert(rpcErrorText('Ошибка постройки', buildErr.message))
       fetchAll(); return
     }
     if (!(buildRes as any)?.ok) {
       sfx.error()
-      const reason = (buildRes as any)?.reason
-      alert(reason === 'limit'
-        ? `❌ На гексе уже ${(buildRes as any)?.have} из 6 зданий.`
-        : '❌ Недостаточно ресурсов для постройки — возможно, вы уже потратили их.')
+      alert(buildFailText(buildRes))
       fetchAll(); return
     }
 
-    const {data:freshBuildsOnHex} = await sb.from('buildings').select('*').eq('hex_x',buildPanel.col).eq('hex_y',buildPanel.row).eq('status','completed')
-    const freshLocal = freshBuildsOnHex||[]
-    let newStab=0; let hasInfra=false
-    freshLocal.forEach((b:any)=>{ if(INFRA_BUILDING_IDS.has(b.building_type)) hasInfra=true; newStab+=25 })
-    if(hasInfra) newStab=Math.max(newStab,50)
-    newStab=Math.min(newStab,100)
-    await sb.from('territories').update({stability:newStab,infrastructure_modifier:Math.min(2.0,(buildPanel.terr.infrastructure_modifier||1.0)+0.1*buildCount)}).eq('id',buildPanel.terr.id)
+    // Стабильность и модификатор инфраструктуры теперь считает сервер
+    // (внутри build_structures) — клиент больше не пишет их напрямую.
+    const newStab = Number((buildRes as any)?.stability ?? 0)
     sfx.build(); setBuildPanel(null); fetchAll()
     addLog(`🏗️ ×${buildCount} ${bt.label} на (${buildPanel.col},${buildPanel.row}) — стаб.${newStab}%`)
     addEvent('success', '🏗️ Постройка', `Построено ×${buildCount} ${bt.label} на (${buildPanel.col},${buildPanel.row})`, { col: buildPanel.col, row: buildPanel.row, building: bt.id, count: buildCount })
@@ -1029,16 +1096,17 @@ const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
     // Раньше при ошибке вставки клиент просил вернуть танк — и мог
     // попросить возврат без ошибки, получив танк бесплатно.
     const { data: tankRes, error: tankErr } = await sb.rpc('place_tank', {
-      p_hex_x: tankPanel.col, p_hex_y: tankPanel.row,
+      p_hex_x: tankPanel.col, p_hex_y: tankPanel.row, p_player_id: myPlayerId(),
     })
-    if (tankErr && /function|schema cache/i.test(tankErr.message)) {
-      sfx.error()
-      alert('⚠ База не обновлена: запустите supabase-economy-security.sql')
-      return
-    }
-    if (tankErr) { sfx.error(); alert('Не удалось вывести танк: ' + tankErr.message); return }
+    if (tankErr) { sfx.error(); alert(rpcErrorText('Не удалось вывести танк', tankErr.message)); return }
     if (!(tankRes as any)?.ok) {
-      sfx.error(); alert('Нет готовых танков!'); return
+      sfx.error()
+      const reason = (tankRes as any)?.reason
+      alert(reason === 'limit'      ? 'Максимум 5 танков на карте!'
+          : reason === 'no_factory' ? 'На этом гексе нет завода танков.'
+          : reason === 'not_owner'  ? 'Это не ваша территория.'
+          : 'Нет готовых танков!')
+      return
     }
     setTankPanel(null); fetchAll(); addLog(`🛡️ Танк выведен на (${tankPanel.col},${tankPanel.row})`)
     addEvent('info', '🛡️ Танк', `Танк выведен на (${tankPanel.col},${tankPanel.row})`, { col: tankPanel.col, row: tankPanel.row })
@@ -1100,10 +1168,10 @@ const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
     // можно было собирать повторно, нажимая кнопку.
     // Теперь сервер делает всё одной транзакцией: читает резерв,
     // обнуляет его и начисляет ровно ту же сумму. Повтор невозможен.
-    const { data: collectRes, error: colErr } = await sb.rpc('collect_my_taxes')
+    const { data: collectRes, error: colErr } = await sb.rpc('collect_my_taxes', { p_player_id: myPlayerId() })
     if (colErr) {
       sfx.error()
-      alert('Не удалось собрать налоги: ' + colErr.message)
+      alert(rpcErrorText('Не удалось собрать налоги', colErr.message))
       return
     }
     const collected = Number((collectRes as any)?.collected || 0)
@@ -1124,7 +1192,26 @@ const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
   const mapWidth = COLS * Math.sqrt(3) * SIZE + SIZE * 4
   const mapHeight = ROWS * SIZE * 1.5 + SIZE * 2
   const buildCategoryIds = (BUILDING_CATEGORIES as any)[buildTab]?.ids||[]
-  const buildingsForTab  = BUILDING_TYPES.filter(b=>buildCategoryIds.includes(b.id)&&b.id!=='capital')
+  const buildingsForTab  = buildingTypes.filter(b=>buildCategoryIds.includes(b.id)&&b.id!=='capital')
+
+  // ── Подсказка новичку (A-15): показываем ОДИН ближайший полезный шаг ──
+  const startHint: string | null = (() => {
+    if (!dispPlayer) return null
+    const myTerrList = territories.filter(t => t.owner_id === dispPlayer.id)
+    if (myTerrList.length === 0)
+      return 'Кликните по свободной соте → «Создать гос.» (500$), чтобы основать государство.'
+    const myBuilds = buildings.filter(b => b.owner_id === dispPlayer.id && b.status === 'completed')
+    if (myBuilds.length === 0)
+      return 'Пока на вашей земле нет зданий — добыча равна нулю. Кликните по своей соте → «Построить»: первое здание даёт стабильность 25% (добыча ×0.5), второе — 50% (×1).'
+    const has = (id: string) => myBuilds.some(b => b.building_type === id)
+    if ((dispPlayer.soldiers || 0) < 1 && !has('barracks'))
+      return 'Для расширения нужен 1 солдат. Постройте «Казарму» (Военная пром.) — она даёт +1.5 солдата в минуту.'
+    if (has('small_business') && !has('factory') && (dispPlayer.details_reserve || 0) < 2)
+      return 'Малому бизнесу нужны детали (2 ⚙️/мин), иначе налог не растёт. Постройте «Завод деталей» (Промышленность).'
+    if ((dispPlayer.tax_reserve || 0) >= 1)
+      return 'В казне накоплены налоги — откройте «Мои ресурсы» (кнопка с ресурсами вверху) и нажмите «Собрать налоги».'
+    return null
+  })()
 
   // Получить все города для рисования дорог
   const citiesWithRoads = territories
@@ -1226,6 +1313,19 @@ const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
            expandMode?'🟢 Расширение (500$). Клик на своей территории — выход.':
            '💡 Клик по соте → меню'}
         </div>
+
+        {startHint && (
+          <div className="rounded-xl p-3 mb-3 border border-sky-500/30 bg-sky-900/20 text-sky-200 text-xs font-medium">
+            <span className="font-black uppercase text-sky-400 mr-2">🧭 Подсказка:</span>{startHint}
+          </div>
+        )}
+
+        {terrainMissing && (
+          <div className="rounded-xl p-3 mb-3 border border-amber-500/40 bg-amber-900/20 text-amber-300 text-xs font-medium">
+            ⚠ У этой комнаты нет карты (рельеф не создан). Попросите администратора проверить базу данных —
+            без карты территории отображаются на пустом поле.
+          </div>
+        )}
 
         {/* Контейнер карты с идеальным центрированием через Flexbox */}
         <div 
@@ -1351,7 +1451,7 @@ const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
                 {a:'diplo',   icon:'🌐',  label:'Дипломатия',    cls:'text-blue-400',  always:false,needTerr:true,needOther:true},
                 {a:'capture', icon:'⚔️', label:'Захватить',     cls:'text-red-400',   always:false,needTerr:true,needOther:true},
                 {a:'rocket',  icon:'🚀',  label:'Ракетная уст.', cls:'text-orange-400',always:false,needTerr:true,needOwn:true,needBuildingType:'rocket_launcher'},
-                {a:'tank',    icon:'🛡️',  label:'Завод танков',  cls:'text-cyan-400',  always:false,needTerr:true,needOwn:true,needBuildingType:'tank_factory'},
+                {a:'tank',    icon:'🛡️',  label:'Завод танков',  cls:'text-cyan-400',  always:false,needTerr:true,needOwn:true,needBuildingType:['strategic_factory','tank_factory']},
                 {a:'movetank',icon:'➡️',  label:'Двигать танк',  cls:'text-yellow-300',always:false,needTerr:true,needOwn:true,needTank:true},
                 {a:'tankfire',icon:'🔥',  label:'Стрелять из танка', cls:'text-red-400',always:false,needTerr:true,needOwn:true,needTank:true},
                 ...(myGP?.is_admin?[{a:'resource',icon:'🛢️',label:'Ресурс (adm)',cls:'text-zinc-500',always:true}]:[]),
@@ -1366,7 +1466,10 @@ const { data: foundRes, error: foundErr } = await sb.rpc('claim_territory', {
                   if(item.needOwn&&!isOwn) return false
                   if(item.needOther&&isOwn) return false
                   if(item.needBuilding&&getBs(ctxMenu.col,ctxMenu.row).filter(b=>b.owner_id===myGP?.id).length===0) return false
-                  if(item.needBuildingType&&!getBs(ctxMenu.col,ctxMenu.row).some((b:any)=>b.building_type===item.needBuildingType)) return false
+                  if(item.needBuildingType){
+                    const need: string[] = Array.isArray(item.needBuildingType) ? item.needBuildingType : [item.needBuildingType]
+                    if(!getBs(ctxMenu.col,ctxMenu.row).some((b:any)=>need.includes(b.building_type))) return false
+                  }
                   if(item.needTank&&!getTanksAt(ctxMenu.col,ctxMenu.row).some((t:any)=>t.owner_id===myGP?.id)) return false
                   return true
                 }

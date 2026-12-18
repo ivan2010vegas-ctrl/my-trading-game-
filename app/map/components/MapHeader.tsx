@@ -82,7 +82,9 @@ export function MapHeader({
               <span className="text-[9px] text-zinc-600 mx-0.5">|</span>
               <span>👶<span className="text-pink-300">{myResources.population.toFixed(1)}</span></span>
               <span className="ml-2 text-xs font-mono bg-zinc-800 px-2 py-0.5 rounded-full text-yellow-400">
-                ⏳{Math.floor(timeLeft / 60)}:{String(timeLeft % 60).padStart(2, '0')}
+                {timeLeft < 0
+                  ? '⏳ —'
+                  : `⏳ ${Math.floor(timeLeft / 60)}:${String(timeLeft % 60).padStart(2, '0')}`}
               </span>
             </button>
           )}

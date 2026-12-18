@@ -29,39 +29,37 @@ export const INFRA_BUILDING_IDS = new Set(['road', 'port', 'strategic_point'])
 
 export const BUILDING_TYPES = [
   // ── ПРОМЫШЛЕННОСТЬ ──
-  { id: 'factory',             icon: '🏭', label: 'Завод деталей',      produces: 'details',    produceAmount: 0.025, costMoney: 2000,  costBricks: 400,  costSteel: 0,    costEnergy: 150,  income_bonus: 10 },
-  { id: 'small_business',      icon: '💵', label: 'Малый бизнес',       produces: 'tax',        produceAmount: 5,     costMoney: 1500,  costBricks: 250,  costSteel: 0,    costEnergy: 0,    income_bonus: 15 },
-  { id: 'power_plant',         icon: '⚡', label: 'Электростанция',     produces: 'energy',     produceAmount: 4,     costMoney: 2500,  costBricks: 400,  costSteel: 500,  costEnergy: 0,    income_bonus: 5  },
-  { id: 'concrete_mine',       icon: '⛰️', label: 'Шахта бетона',       produces: 'bricks',     produceAmount: 6,     costMoney: 1800,  costBricks: 0,    costSteel: 400,  costEnergy: 0,    income_bonus: 5  },
-  { id: 'steel_factory',       icon: '🔩', label: 'Металлург. завод',   produces: 'steel',      produceAmount: 4,     costMoney: 3000,  costBricks: 800,  costSteel: 0,    costEnergy: 400,  income_bonus: 8  },
-  { id: 'steel_smelter',       icon: '🔥', label: 'Плавильня стали',    produces: 'steel',      produceAmount: 4,     costMoney: 3000,  costBricks: 500,  costSteel: 0,    costEnergy: 500,  income_bonus: 8  },
-  { id: 'logging_camp',        icon: '🌲', label: 'Лесозагот. лагерь', produces: 'bricks',     produceAmount: 6,     costMoney: 2500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
-  { id: 'steel_smelter_money', icon: '🏗️', label: 'Плавильня ($$)',    produces: 'steel',      produceAmount: 8,     costMoney: 2500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
-  { id: 'solar_plant',         icon: '☀️', label: 'Солнечная станция',  produces: 'energy',     produceAmount: 10,    costMoney: 2500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
+  { id: 'factory',             icon: '🏭', label: 'Завод деталей',      produces: 'details',    produceAmount: 3,     costMoney: 2000,  costBricks: 400,  costSteel: 0,    costEnergy: 150,  income_bonus: 10 },
+  { id: 'small_business',      icon: '💵', label: 'Малый бизнес',       produces: 'tax',        produceAmount: 40,    costMoney: 1500,  costBricks: 250,  costSteel: 0,    costEnergy: 0,    income_bonus: 15 },
+  { id: 'power_plant',         icon: '⚡', label: 'Электростанция',     produces: 'energy',     produceAmount: 50,    costMoney: 2500,  costBricks: 400,  costSteel: 500,  costEnergy: 0,    income_bonus: 5  },
+  { id: 'concrete_mine',       icon: '⛰️', label: 'Шахта бетона',       produces: 'bricks',     produceAmount: 70,    costMoney: 1800,  costBricks: 0,    costSteel: 400,  costEnergy: 0,    income_bonus: 5  },
+  { id: 'steel_factory',       icon: '🔩', label: 'Металлург. завод',   produces: 'steel',      produceAmount: 45,    costMoney: 3000,  costBricks: 800,  costSteel: 0,    costEnergy: 400,  income_bonus: 8  },
+  { id: 'steel_smelter',       icon: '🔥', label: 'Плавильня стали',    produces: 'steel',      produceAmount: 45,    costMoney: 3000,  costBricks: 500,  costSteel: 0,    costEnergy: 500,  income_bonus: 8  },
+  { id: 'logging_camp',        icon: '🌲', label: 'Лесозагот. лагерь', produces: 'bricks',     produceAmount: 50,    costMoney: 2500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
+  { id: 'steel_smelter_money', icon: '🏗️', label: 'Плавильня ($$)',    produces: 'steel',      produceAmount: 60,    costMoney: 2500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
+  { id: 'solar_plant',         icon: '☀️', label: 'Солнечная станция',  produces: 'energy',     produceAmount: 80,    costMoney: 2500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
 
   // ── ВОЕННАЯ ПРОМ. ──
-  { id: 'military_factory',    icon: '⚔️', label: 'Военный завод',     produces: 'bombs',      produceAmount: 0.025, costMoney: 3500,  costBricks: 0,    costSteel: 600,  costEnergy: 250,  income_bonus: 5  },
-  { id: 'barracks',            icon: '🪖', label: 'Казарма',            produces: 'soldiers',   produceAmount: 0.025, costMoney: 2000,  costBricks: 300,  costSteel: 200,  costEnergy: 100,  income_bonus: 0  },
-  { id: 'rocket_launcher',     icon: '🚀', label: 'Ракетная установка', produces: 'rockets',    produceAmount: 0.002, costMoney: 5000,  costBricks: 500,  costSteel: 800,  costEnergy: 400,  income_bonus: 0  },
+  { id: 'military_factory',    icon: '⚔️', label: 'Военный завод',     produces: 'bombs',      produceAmount: 2,     costMoney: 3500,  costBricks: 0,    costSteel: 600,  costEnergy: 250,  income_bonus: 5  },
+  { id: 'barracks',            icon: '🪖', label: 'Казарма',            produces: 'soldiers',   produceAmount: 1.5,   costMoney: 2000,  costBricks: 300,  costSteel: 200,  costEnergy: 100,  income_bonus: 0  },
+  { id: 'rocket_launcher',     icon: '🚀', label: 'Ракетная установка', produces: 'rockets',    produceAmount: 0.15,  costMoney: 5000,  costBricks: 500,  costSteel: 800,  costEnergy: 400,  income_bonus: 0  },
   {
     id: 'strategic_factory',
     icon: '🏭',
     label: 'Стратег. завод',
     produces: 'tanks',        // производит и танки
-    produceAmount: 0.01,
+    produceAmount: 0.4,
     costMoney: 6000,
     costBricks: 800,
     costSteel: 1000,
     costEnergy: 500,
     income_bonus: 0,
-    // Дополнительно производит катюши (логика в produceResources)
-    also_produces: 'katyushas',
-    also_amount: 0.005,
+    // Катюши сервер не производит (AUDIT_TODO C-02) — поэтому здесь только танки
   },
   // Старый tank_factory — оставляем для совместимости, скрываем из UI (нет в categories)
-  { id: 'tank_factory',        icon: '🛡️', label: 'Завод танков (уст.)', produces: 'tanks',     produceAmount: 0.01, costMoney: 6000,  costBricks: 800,  costSteel: 1000, costEnergy: 500,  income_bonus: 0  },
-  { id: 'fortification',       icon: '🧱', label: 'Укрепление',         produces: null,         produceAmount: 0,    costMoney: 4000,  costBricks: 1500, costSteel: 500,  costEnergy: 0,    income_bonus: 0  },
-  { id: 'strategic_point',     icon: '🔺', label: 'Стратег. узел',     produces: null,         produceAmount: 0,    costMoney: 4000,  costBricks: 1000, costSteel: 700,  costEnergy: 500,  income_bonus: 25 },
+  { id: 'tank_factory',        icon: '🛡️', label: 'Завод танков (уст.)', produces: 'tanks',     produceAmount: 0.4,  costMoney: 6000,  costBricks: 800,  costSteel: 1000, costEnergy: 500,  income_bonus: 0  },
+  { id: 'fortification',       icon: '🧱', label: 'Укрепление',         produces: null,         produceAmount: 0,    costMoney: 4000,  costBricks: 600,  costSteel: 600,  costEnergy: 200,  income_bonus: 0  },
+  { id: 'strategic_point',     icon: '🔺', label: 'Стратег. узел',     produces: null,         produceAmount: 0,    costMoney: 4000,  costBricks: 400,  costSteel: 400,  costEnergy: 200,  income_bonus: 25 },
 
   // ── АВИАЦИЯ ──
   {
@@ -69,7 +67,7 @@ export const BUILDING_TYPES = [
     icon: '✈️',
     label: 'Авиабаза',
     produces: 'planes',
-    produceAmount: 0.05,     // +0.5 самолёта за 10 минут
+    produceAmount: 0.5,      // самолётов за тик (как в run_economy_tick)
     costMoney: 5000,
     costBricks: 800,
     costSteel: 1000,
@@ -92,8 +90,8 @@ export const BUILDING_TYPES = [
   },
 
   // ── ИНФРАСТРУКТУРА ──
-  { id: 'road',    icon: '🛤️', label: 'Дорога', produces: null, produceAmount: 0, costMoney: 1200, costBricks: 150, costSteel: 0,   costEnergy: 0,   income_bonus: 8  },
-  { id: 'port',    icon: '⚓', label: 'Порт',   produces: null, produceAmount: 0, costMoney: 3000, costBricks: 800, costSteel: 400, costEnergy: 0,   income_bonus: 20 },
+  { id: 'road',    icon: '🛤️', label: 'Дорога', produces: null, produceAmount: 0, costMoney: 1200, costBricks: 300, costSteel: 100, costEnergy: 0,   income_bonus: 8  },
+  { id: 'port',    icon: '⚓', label: 'Порт',   produces: null, produceAmount: 0, costMoney: 3000, costBricks: 500, costSteel: 400, costEnergy: 150, income_bonus: 20 },
   { id: 'capital', icon: '⭐', label: 'Столица', produces: null, produceAmount: 0, costMoney: 0,    costBricks: 0,   costSteel: 0,   costEnergy: 0,   income_bonus: 30 },
 ]
 
@@ -104,6 +102,66 @@ export const RESOURCE_ICONS: Record<string, string> = {
   planes: '✈️',  katyushas: '🔴',
 }
 export const RESOURCE_TYPES = ['bricks', 'steel', 'energy']
+
+/**
+ * Зеркало баланса серверного run_economy_tick (supabase-economy-business.sql).
+ * Все значения — «за тик» (тик ≈ 1 минута). Если меняете цифры в SQL —
+ * меняйте и здесь, иначе интерфейс снова начнёт показывать неверное производство.
+ */
+export const SERVER_BALANCE = {
+  TICK_SECONDS: 60,
+  /** базовая добыча одного гекса при стабильности ≥ 50% (×0.5 при ≥25%, ×1.5 при 100%) */
+  TERRITORY_BASE: { bricks: 40, steel: 20, energy: 30, tax: 25 },
+  /** добавка за гекс с месторождением */
+  DEPOSIT_BONUS: { bricks: 60, steel: 30, energy: 45 },
+  /** сколько деталей в тик нужно одному малому бизнесу */
+  DETAILS_PER_BUSINESS: 2,
+  /** население за тик с гекса со стабильностью ≥ 50% */
+  POP_PER_STABLE_HEX: 0.05,
+  /** содержание армии за тик на единицу */
+  UPKEEP: { soldiers: 0.5, tanks: 15, rockets: 40, planes: 25 },
+}
+
+/** Множитель добычи гекса от стабильности (как в тике). */
+export function stabilityMult(stability: number): number {
+  if (stability >= 100) return 1.5
+  if (stability >= 50) return 1
+  if (stability >= 25) return 0.5
+  return 0
+}
+
+/**
+ * Цены зданий: ИСТОЧНИК ИСТИНЫ — таблица building_costs на сервере
+ * (именно по ней build_structures списывает ресурсы). Числа в BUILDING_TYPES —
+ * лишь запасной вариант, пока справочник не загрузился. Раньше клиент и сервер
+ * имели разные цены: кнопка «Построить» была активна, а сервер отказывал.
+ */
+export type BuildingCostRow = {
+  building_type: string
+  cost_money: number
+  cost_bricks: number
+  cost_steel: number
+  cost_energy: number
+}
+
+export function applyServerCosts<T extends { id: string; costMoney: number; costBricks: number; costSteel: number; costEnergy: number }>(
+  types: T[],
+  rows: BuildingCostRow[] | null | undefined,
+): T[] {
+  if (!rows || rows.length === 0) return types
+  const byType = new Map(rows.map(r => [r.building_type, r]))
+  return types.map(bt => {
+    const r = byType.get(bt.id)
+    if (!r) return bt
+    return {
+      ...bt,
+      costMoney:  Number(r.cost_money)  || 0,
+      costBricks: Number(r.cost_bricks) || 0,
+      costSteel:  Number(r.cost_steel)  || 0,
+      costEnergy: Number(r.cost_energy) || 0,
+    }
+  })
+}
 
 // ── СТАТЫ ЮНИТОВ (авиация) ──
 // Пока не используется в интерфейсе, но нужны для будущей панели авиации.

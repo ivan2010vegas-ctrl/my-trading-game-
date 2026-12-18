@@ -11,11 +11,16 @@ interface Props {
 }
 
 export function ResourcesPanel({ myResources, bonusSources, dispPlayer, businessCount = 0, onClose, onCollect }: Props) {
-  // Малый бизнес требует 2 детали за тик. Если их не хватает —
-  // доход падает, и игрок должен увидеть причину.
-  const detailsNeed = businessCount * 2
-  const detailsHave = myResources.detailsPerCycle || 0
-  const starving = businessCount > 0 && detailsHave < detailsNeed
+  // Малый бизнес требует 2 детали за тик. Хватает ли — решает СКЛАД + производство
+  // (раньше сравнивалось только производство, и предупреждение горело даже при полном складе).
+  // Все числа считает map/page.tsx по формулам серверного тика.
+  const detailsNeed = myResources.detailsNeed ?? businessCount * 2
+  const detailsMade = myResources.detailsPerCycle || 0
+  const detailsStock = myResources.details || 0
+  const supply = Math.round((myResources.supplyRatio ?? 1) * 100)
+  const starving = detailsNeed > 0 && (detailsStock + detailsMade) < detailsNeed
+  const canCollect = Math.floor(myResources.tax || 0) > 0
+  const DEPOSIT: Record<string, number> = { 'Бетон': 60, 'Сталь': 30, 'Энергия': 45 }
   return (
     <div className="fixed inset-0 bg-black/50 nexus-backdrop z-[200] flex justify-end" onClick={onClose}>
       <div className="w-96 bg-[#12161c] border-l border-zinc-800 h-full overflow-y-auto p-6 nexus-slide-in" onClick={e => e.stopPropagation()}>
@@ -36,7 +41,9 @@ export function ResourcesPanel({ myResources, bonusSources, dispPlayer, business
               <span className={`font-black ${r.color}`}>{Math.floor(r.val)}</span>
             </div>
             <div className="text-sm text-zinc-400">+{Math.floor(r.per)}/мин</div>
-            <div className="text-xs text-zinc-600 mt-1">{r.cnt > 0 ? `• Бонус ${r.cnt * 15}%` : '• Нет бонусов'}</div>
+            <div className="text-xs text-zinc-600 mt-1">
+              {r.cnt > 0 ? `• Месторождения: ${r.cnt} (+${r.cnt * (DEPOSIT[r.label] || 0)}/мин)` : '• Нет месторождений'}
+            </div>
           </div>
         ))}
 
@@ -49,8 +56,9 @@ export function ResourcesPanel({ myResources, bonusSources, dispPlayer, business
               ⚠️ Предприятиям не хватает деталей
             </p>
             <p className="text-[10px] text-amber-400/80 mt-1">
-              Нужно {detailsNeed} ⚙️/мин, производится {detailsHave.toFixed(1)}.
-              Постройте завод деталей или купите их у другого игрока.
+              Нужно {detailsNeed} ⚙️/мин, на складе {detailsStock.toFixed(1)}, производится {detailsMade.toFixed(1)}.
+              Доход предприятий сейчас: {supply}%.
+              Постройте завод деталей (+3 ⚙️/мин) или купите детали у другого игрока.
             </p>
           </div>
         )}
@@ -93,8 +101,16 @@ export function ResourcesPanel({ myResources, bonusSources, dispPlayer, business
           <div className="text-xs text-zinc-600 mt-1">• +0.05 за каждый гекс со стаб.≥50</div>
         </div>
 
-        <button onClick={onCollect} className="w-full bg-yellow-500 text-black py-4 rounded-xl font-black text-sm hover:bg-yellow-400 transition-all">
-          💰 СОБРАТЬ НАЛОГИ {myResources.tax > 0 ? `(+$${Math.floor(myResources.tax)})` : ''}
+        {myResources.upkeepPerCycle > 0 && (
+          <div className="bg-red-900/10 border border-red-900/30 rounded-xl p-3 mb-3 text-xs text-red-300">
+            🪖 Содержание армии: −${myResources.upkeepPerCycle.toFixed(1)}/мин из казны.
+            Если денег не хватит, армия начнёт разбегаться.
+          </div>
+        )}
+
+        <button onClick={onCollect} disabled={!canCollect}
+          className="w-full bg-yellow-500 text-black py-4 rounded-xl font-black text-sm hover:bg-yellow-400 transition-all disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-yellow-500">
+          💰 СОБРАТЬ НАЛОГИ {canCollect ? `(+$${Math.floor(myResources.tax)})` : '(пока нет)'}
         </button>
         <p className="text-[10px] text-zinc-600 text-center mt-2">
           Налоги превращаются в деньги. Сырьё остаётся на складе.
