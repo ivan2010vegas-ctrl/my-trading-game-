@@ -16,6 +16,7 @@ import { ensureAuth } from '@/lib/auth'
 
 export default function GlobalProduction() {
   const busy = useRef(false)
+  const finishedSessionRef = useRef<string | null>(null)
 
   useEffect(() => {
     let stopped = false
@@ -25,6 +26,7 @@ export default function GlobalProduction() {
 
       const sessionId = localStorage.getItem('gameSessionId')
       if (!sessionId) return
+      if (finishedSessionRef.current === sessionId) return
 
       busy.current = true
       try {
@@ -33,18 +35,28 @@ export default function GlobalProduction() {
         const uid = await ensureAuth()
         if (!uid) return
 
-        // Всю работу делает база. Если минута ещё не прошла,
-        // функция вернёт { ok: false, reason: 'too_soon' } и ничего не изменит.
-        const { data, error } = await supabase.rpc('run_my_economy_tick')
+        // Передаём текущую комнату (сервер проверит членство и что статус = 'active').
+        let { data, error } = await supabase.rpc('run_my_economy_tick', { p_session_id: sessionId })
+        if (error && /function|schema cache/i.test(error.message)) {
+          // Обратная совместимость со старой 0-аргументной сигнатурой до применения миграции
+          const fallback = await supabase.rpc('run_my_economy_tick')
+          data = fallback.data
+          error = fallback.error
+        }
+
         if (error) {
-          // Понятная подсказка, если не применены SQL-миграции
           if (/function|schema cache/i.test(error.message)) {
-            console.error('⚠ Запустите supabase-fix-economy.sql и supabase-security.sql')
+            console.error('⚠ Запустите supabase-p0-complete.sql')
           } else {
             console.error('run_my_economy_tick error:', error)
           }
-        } else if (data && (data as any).ok) {
-          console.debug('Экономический тик выполнен:', data)
+        } else if (data) {
+          const reason = (data as any).reason
+          if (reason === 'session_finished') {
+            finishedSessionRef.current = sessionId
+          } else if ((data as any).ok) {
+            console.debug('Экономический тик выполнен:', data)
+          }
         }
       } catch (e) {
         console.error('GlobalProduction error:', e)

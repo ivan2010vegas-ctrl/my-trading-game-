@@ -1,13 +1,21 @@
 'use client'
-import { useEffect, useState } from 'react'
-import { createClient } from '@supabase/supabase-js'
+// АДМИНКА (E-09)
+//
+// Что исправлено по сравнению с первой версией:
+//   • единый клиент Supabase (E-01) вместо собственного createClient;
+//   • «Доступ закрыт» показывается ТОЛЬКО когда сервер ответил «вы не админ».
+//     Сетевой сбой / истёкший токен раньше выглядели как отказ в правах — теперь
+//     это отдельный экран с причиной и кнопкой «Повторить»;
+//   • данные грузятся ПО КОМНАТЕ, а не все комнаты одним списком: у PostgREST
+//     лимит 1000 строк, и часть игроков/территорий молча пропадала;
+//   • кнопки заблокированы на время запроса (раньше двойной клик отправлял RPC дважды);
+//   • нативные confirm/prompt заменены на стилизованные confirmDialog/promptDialog;
+//   • realtime с debounce и только по нужным таблицам (раньше любое изменение
+//     в любой таблице базы перезагружало всю админку).
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
+import { supabase } from '@/lib/supabase'
 import { confirmDialog, promptDialog } from '../components/Notifications'
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-)
 
 const SIZE = 36
 const COLS = 18
@@ -69,6 +77,21 @@ const MODS_CONFIG = [
 ]
 
 type Tab = 'players' | 'stocks' | 'territories' | 'map' | 'sessions'
+type AccessState = 'checking' | 'granted' | 'denied' | 'error'
+
+/** Размер страницы: заметно больше 1000, но с запасом под лимит PostgREST на один ответ */
+const PAGE = 1000
+const MAX_PAGES = 50
+
+/** Человекочитаемая причина ошибки админского запроса */
+function describeAdminError(err: any): string {
+  const msg = String(err?.message || err || '')
+  const code = String(err?.code || '')
+  if (/permission denied|недостаточно прав|требуются права/i.test(msg) || code === '42501') return 'Недостаточно прав администратора'
+  if (/JWT expired|jwt.*expired/i.test(msg)) return 'Сессия истекла — перезайдите и повторите'
+  if (/fetch|network|timeout/i.test(msg)) return 'Нет связи с сервером — проверьте интернет и повторите'
+  return msg || 'Неизвестная ошибка сервера'
+}
 
 export default function AdminPanel() {
   const [players, setPlayers]         = useState<any[]>([])
@@ -78,77 +101,161 @@ export default function AdminPanel() {
   // Доступ проверяется НА СЕРВЕРЕ. Прятать ссылку бесполезно —
   // любой может открыть /admin вручную, но данные не загрузятся.
   const [isAdmin, setIsAdmin]         = useState<boolean | null>(null)
+  const [accessState, setAccessState] = useState<AccessState>('checking')
+  const [accessError, setAccessError] = useState('')
+  const [selectedSessionId, setSelectedSessionId] = useState<string>('')
   const [editingStock, setEditingStock]   = useState<any>(null)
   const [loading, setLoading]             = useState(true)
+  const [busy, setBusy]                   = useState<string | null>(null)
   const [activeTab, setActiveTab]         = useState<Tab>('players')
   const [editingPlayer, setEditingPlayer] = useState<any>(null)
   const [editForm, setEditForm]           = useState({ name: '', color: '', money: '', stability: '' })
   const [changingOwner, setChangingOwner] = useState<any>(null)
   const [newOwnerId, setNewOwnerId]       = useState('')
   const [endingSession, setEndingSession] = useState<any>(null)
-  const [toast, setToast]                 = useState('')
+  const [toastMsg, setToastMsg]           = useState('')
+  const toastRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const reloadRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const busyRef = useRef(false)
+  busyRef.current = busy !== null
 
   const showToast = (msg: string) => {
-    setToast(msg)
-    setTimeout(() => setToast(''), 3000)
+    setToastMsg(msg)
+    if (toastRef.current) clearTimeout(toastRef.current)
+    toastRef.current = setTimeout(() => setToastMsg(''), 3200)
+  }
+  useEffect(() => () => { if (toastRef.current) clearTimeout(toastRef.current); if (reloadRef.current) clearTimeout(reloadRef.current) }, [])
+
+  /** Загрузить все страницы выборки (обход лимита PostgREST 1000 строк) */
+  const fetchAllPages = async (build: (from: number, to: number) => PromiseLike<{ data: any[] | null; error: any }>) => {
+    const all: any[] = []
+    for (let page = 0; page < MAX_PAGES; page++) {
+      const from = page * PAGE
+      const { data, error } = await build(from, from + PAGE - 1)
+      if (error) throw error
+      const rows = data || []
+      all.push(...rows)
+      if (rows.length < PAGE) break
+    }
+    return all
   }
 
-  const fetchData = async () => {
-    // Проверяем права серверной функцией (не по флагу в React!)
-    const { data: adminFlag, error: adminErr } = await supabase.rpc('is_admin')
-    if (adminErr) {
-      console.error('is_admin:', adminErr.message)
-      setIsAdmin(false)
-      setLoading(false)
-      return
-    }
-    if (adminFlag !== true) {
-      setIsAdmin(false)
-      setLoading(false)
-      return
-    }
-    setIsAdmin(true)
+  const fetchData = useCallback(async (sessionId?: string, opts?: { silent?: boolean }) => {
+    const sid = sessionId !== undefined ? sessionId : selectedSessionId
+    if (!opts?.silent) setLoading(true)
+    try {
+      // Проверяем права серверной функцией (не по флагу в React!)
+      const { data: adminFlag, error: adminErr } = await supabase.rpc('is_admin')
+      if (adminErr) {
+        console.error('is_admin:', adminErr.message)
+        setAccessError(describeAdminError(adminErr))
+        setAccessState('error')
+        setIsAdmin(false)
+        return
+      }
+      if (adminFlag !== true) {
+        setAccessState('denied')
+        setIsAdmin(false)
+        return
+      }
+      setAccessState('granted')
+      setIsAdmin(true)
 
-    const [p, s, t, sess] = await Promise.all([
-      supabase.from('players').select('*').order('money', { ascending: false }),
-      supabase.from('stocks').select('*').order('id'),
-      supabase.from('territories').select('*'),
-      supabase.from('game_sessions').select('*').order('created_at', { ascending: false }),
-    ])
-    if (p.data) setPlayers(p.data)
-    if (s.data) setStocks(s.data)
-    if (t.data) setTerritories(t.data)
-    if (sess.data) setSessions(sess.data)
-    setLoading(false)
-  }
+      const [sess, p, s, t] = await Promise.all([
+        fetchAllPages((from, to) =>
+          supabase.from('game_sessions').select('*').order('created_at', { ascending: false }).range(from, to)),
+        fetchAllPages((from, to) =>
+          supabase.from('players').select('*').order('money', { ascending: false }).range(from, to)),
+        fetchAllPages((from, to) =>
+          supabase.from('stocks').select('*').order('id').range(from, to)),
+        fetchAllPages((from, to) => {
+          let q = supabase.from('territories').select('*').order('id')
+          if (sid) q = q.eq('session_id', sid)
+          return q.range(from, to)
+        }),
+      ])
+      setSessions(sess)
+      setPlayers(sid ? p.filter((pl: any) => pl.game_session_id === sid) : p)
+      setStocks(s)
+      setTerritories(t)
+    } catch (e: any) {
+      console.error('admin fetch error:', e)
+      setAccessError(describeAdminError(e))
+      setAccessState('error')
+      showToast('❌ ' + describeAdminError(e))
+    } finally {
+      setLoading(false)
+    }
+  }, [selectedSessionId])
 
+  // Первичная загрузка + выбор комнаты + realtime с debounce
+  useEffect(() => { fetchData(selectedSessionId) }, [selectedSessionId])
   useEffect(() => {
-    fetchData()
-    const sub = supabase.channel('admin_sync')
-      .on('postgres_changes', { event: '*', schema: 'public' }, fetchData)
+    if (accessState !== 'granted') return
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null
+    const scheduleReload = () => {
+      if (reloadTimer) clearTimeout(reloadTimer)
+      reloadTimer = setTimeout(() => { fetchData(selectedSessionId, { silent: true }) }, 900)
+    }
+    const ch = supabase.channel('admin_sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'players' }, scheduleReload)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'territories' }, scheduleReload)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'game_sessions' }, scheduleReload)
       .subscribe()
-    return () => { supabase.removeChannel(sub) }
-  }, [])
+    return () => { if (reloadTimer) clearTimeout(reloadTimer); supabase.removeChannel(ch) }
+  }, [accessState, selectedSessionId, fetchData])
+
+  /**
+   * Обёртка админской операции: блокирует кнопки на время запроса,
+   * проверяет ошибку и перечитывает данные. Раньше двойной клик отправлял RPC дважды,
+   * а результат большинства запросов не проверялся вовсе.
+   */
+  const runOp = async (key: string, fn: () => PromiseLike<{ error: any }>, okText?: string) => {
+    if (busyRef.current) return false
+    setBusy(key)
+    try {
+      const { error } = await fn()
+      if (error) {
+        showToast('❌ ' + describeAdminError(error))
+        if (/требуются права|permission denied/i.test(String(error.message))) setAccessState('denied')
+        return false
+      }
+      if (okText) showToast(okText)
+      await fetchData(selectedSessionId, { silent: true })
+      return true
+    } catch (e: any) {
+      showToast('❌ ' + describeAdminError(e))
+      return false
+    } finally {
+      setBusy(null)
+    }
+  }
 
   // ── Редактирование игрока ──
   const openEditPlayer = (p: any) => {
     setEditingPlayer(p)
-    setEditForm({ name: p.name, color: p.color || '#808080', money: String(p.money || 0), stability: String(p.stability || 100) })
+    setEditForm({
+      name: p.name,
+      color: p.color || '#808080',
+      money: String(p.money ?? 0),
+      // E-09: `p.stability || 100` превращал стабильность 0 в 100. Теперь 0 остаётся 0.
+      stability: String(p.stability ?? 100),
+    })
   }
   const saveEditPlayer = async () => {
     if (!editingPlayer) return
+    // Пустое поле стабильности → оставить как есть (не 100)
+    const stabilityRaw = editForm.stability.trim()
+    const stability = stabilityRaw === '' ? Number(editingPlayer.stability ?? 100) : Number(stabilityRaw)
     // Через серверную функцию: она сама проверит права
-    const { error } = await supabase.rpc('admin_update_player', {
+    const ok = await runOp('savePlayer', () => supabase.rpc('admin_update_player', {
       p_player: editingPlayer.id,
       p_name: editForm.name,
       p_color: editForm.color,
-      p_money: parseInt(editForm.money) || 0,
-      p_stability: Math.min(100, Math.max(0, parseInt(editForm.stability) || 100)),
-    })
-    if (error) { showToast('❌ ' + error.message); return }
-    setEditingPlayer(null)
-    showToast('✅ Игрок сохранён')
-    fetchData()
+      p_money: Number(editForm.money) || 0,
+      p_stability: Math.min(100, Math.max(0, Number.isFinite(stability) ? stability : 0)),
+    }), '✅ Игрок сохранён')
+    if (ok) setEditingPlayer(null)
   }
   const deletePlayer = async (id: string, name: string) => {
     if (!(await confirmDialog({
@@ -157,10 +264,7 @@ export default function AdminPanel() {
       confirmText: 'Удалить',
       danger: true,
     }))) return
-    const { error } = await supabase.rpc('admin_delete_player', { p_player: id })
-    if (error) { showToast('❌ ' + error.message); return }
-    showToast('🗑 Игрок удалён')
-    fetchData()
+    await runOp('delPlayer:' + id, () => supabase.rpc('admin_delete_player', { p_player: id }), '🗑 Игрок удалён')
   }
   const adjustBalance = async (id: string, current: number) => {
     const val = await promptDialog({
@@ -170,20 +274,14 @@ export default function AdminPanel() {
       confirmText: 'Применить',
     })
     if (!val) return
-    const delta = parseInt(val, 10)
-    if (isNaN(delta)) { showToast('❌ Введите целое число'); return }
-    const { error } = await supabase.rpc('admin_adjust_money', {
-      p_player: id, p_delta: delta,
-    })
-    if (error) { showToast('❌ ' + error.message); return }
-    fetchData()
+    const delta = Number(val)
+    if (!Number.isFinite(delta)) { showToast('❌ Введите число'); return }
+    await runOp('money:' + id, () => supabase.rpc('admin_adjust_money', { p_player: id, p_delta: delta }))
   }
 
   // ── Территории ──
   const deleteTerritory = async (id: string) => {
-    const { error } = await supabase.rpc('admin_delete_territory', { p_territory: id })
-    if (error) { showToast('❌ ' + error.message); return }
-    fetchData()
+    await runOp('delTerr:' + id, () => supabase.rpc('admin_delete_territory', { p_territory: id }))
   }
   const deleteAllTerritories = async (ownerId: string, name: string) => {
     if (!(await confirmDialog({
@@ -192,24 +290,17 @@ export default function AdminPanel() {
       confirmText: 'Удалить все',
       danger: true,
     }))) return
-    const { error } = await supabase.rpc('admin_delete_territories_of', { p_owner: ownerId })
-    if (error) { showToast('❌ ' + error.message); return }
-    showToast('🗑 Территории удалены')
-    fetchData()
+    await runOp('delTerrs:' + ownerId, () => supabase.rpc('admin_delete_territories_of', { p_owner: ownerId }), '🗑 Территории удалены')
   }
   const toggleCapital = async (t: any) => {
-    const { error } = await supabase.rpc('admin_toggle_capital', { p_territory: t.id })
-    if (error) { showToast('❌ ' + error.message); return }
-    fetchData()
+    await runOp('capital:' + t.id, () => supabase.rpc('admin_toggle_capital', { p_territory: t.id }))
   }
   const saveChangeOwner = async () => {
     if (!changingOwner) return
-    const { error } = await supabase.rpc('admin_set_territory_owner', {
+    const ok = await runOp('owner:' + changingOwner.id, () => supabase.rpc('admin_set_territory_owner', {
       p_territory: changingOwner.id, p_owner: newOwnerId || null,
-    })
-    if (error) { showToast('❌ ' + error.message); return }
-    setChangingOwner(null)
-    fetchData()
+    }))
+    if (ok) setChangingOwner(null)
   }
 
   // ── Акции ──
@@ -224,16 +315,14 @@ export default function AdminPanel() {
     return { price: Math.max(1, Math.round(base + base * pct / 100)), pct }
   }
   const saveChanges = async () => {
+    if (!editingStock) return
     const { price } = getCalc(editingStock)
-    const { error } = await supabase.rpc('admin_update_stock', {
+    const ok = await runOp('stock:' + editingStock.id, () => supabase.rpc('admin_update_stock', {
       p_stock: editingStock.id,
       p_price: price,
       p_modifiers: editingStock.active_modifiers,
-    })
-    if (error) { showToast('❌ ' + error.message); return }
-    setEditingStock(null)
-    showToast('✅ Акция обновлена')
-    fetchData()
+    }), '✅ Акция обновлена')
+    if (ok) setEditingStock(null)
   }
 
   // ── Сессии ──
@@ -243,14 +332,11 @@ export default function AdminPanel() {
   const confirmEndSession = async (winnerId: string | null) => {
     if (!endingSession) return
     // Завершение игры и уведомления — одной серверной операцией
-    const { error } = await supabase.rpc('admin_end_session', {
+    const ok = await runOp('endSession:' + endingSession.id, () => supabase.rpc('admin_end_session', {
       p_session: endingSession.id,
       p_winner: winnerId,
-    })
-    if (error) { showToast('❌ ' + error.message); return }
-    setEndingSession(null)
-    showToast('🏁 Игра завершена!')
-    fetchData()
+    }), '🏁 Игра завершена!')
+    if (ok) setEndingSession(null)
   }
   const deleteSession = async (id: string) => {
     if (!(await confirmDialog({
@@ -259,20 +345,40 @@ export default function AdminPanel() {
       confirmText: 'Удалить',
       danger: true,
     }))) return
-    const { error } = await supabase.rpc('admin_delete_session', { p_session: id })
-    if (error) { showToast('❌ ' + error.message); return }
-    fetchData()
+    await runOp('delSession:' + id, () => supabase.rpc('admin_delete_session', { p_session: id }), '🗑 Сессия удалена')
   }
 
-  if (loading) return (
+  if (accessState === 'checking' || (accessState === 'granted' && loading && sessions.length === 0)) return (
     <div className="h-screen bg-black flex items-center justify-center font-black text-white text-2xl animate-pulse">
       ADMIN_LOADING...
     </div>
   )
 
-  // Нет прав — показываем заглушку. Данные даже не запрашивались,
+  // E-09: ошибка ПРОВЕРКИ ДОСТУПА (сеть/JWT/сервер) ≠ «Доступ закрыт».
+  // Раньше любая ошибка is_admin показывала «Доступ закрыт», и админ думал, что у него нет прав.
+  if (accessState === 'error') return (
+    <div className="h-screen bg-[#0a0a0c] flex items-center justify-center p-6">
+      <div className="text-center max-w-md">
+        <p className="text-6xl mb-4">⚠️</p>
+        <h1 className="text-2xl font-black text-white mb-2">Не удалось проверить доступ</h1>
+        <p className="text-zinc-500 text-sm mb-2">Это сетевая ошибка или истёкшая сессия, а не отказ в правах.</p>
+        <p className="text-red-400/90 text-xs font-mono mb-6 break-words">{accessError || 'Нет связи с сервером'}</p>
+        <div className="flex items-center justify-center gap-3">
+          <button onClick={() => fetchData(selectedSessionId)} disabled={loading}
+            className="bg-yellow-500 hover:bg-yellow-400 disabled:opacity-50 text-black px-6 py-3 rounded-xl font-black transition-all">
+            {loading ? 'Повторяем…' : 'Повторить'}
+          </button>
+          <Link href="/" className="inline-block bg-zinc-800 text-zinc-300 px-6 py-3 rounded-xl font-black hover:bg-zinc-700 transition-all">
+            ← В игру
+          </Link>
+        </div>
+      </div>
+    </div>
+  )
+
+  // Сервер ответил «вы не админ» — только теперь заглушка. Данные даже не запрашивались,
   // а любые админ-операции сервер отклонит в любом случае.
-  if (isAdmin !== true) return (
+  if (accessState === 'denied' || isAdmin !== true) return (
     <div className="h-screen bg-[#0a0a0c] flex items-center justify-center p-6">
       <div className="text-center max-w-md">
         <p className="text-6xl mb-4">🔒</p>
@@ -301,9 +407,9 @@ export default function AdminPanel() {
   return (
     <main className="min-h-screen bg-[#0a0a0c] text-zinc-400 font-sans">
       {/* Toast */}
-      {toast && (
-        <div className="fixed top-6 right-6 z-[999] bg-green-600 text-white px-6 py-3 rounded-2xl font-black shadow-2xl animate-bounce">
-          {toast}
+      {toastMsg && (
+        <div className={`fixed top-6 right-6 z-[999] text-white px-6 py-3 rounded-2xl font-black shadow-2xl animate-bounce ${toastMsg.startsWith('❌') ? 'bg-red-600' : 'bg-green-600'}`}>
+          {toastMsg}
         </div>
       )}
 
@@ -314,6 +420,24 @@ export default function AdminPanel() {
             Nexus <span className="text-red-600">Admin</span>
           </h1>
           <div className="flex items-center gap-3">
+            {/* E-09: данные грузятся по комнате — без этого в одном списке шли все партии (и лимит 1000 строк) */}
+            <select
+              value={selectedSessionId}
+              onChange={e => setSelectedSessionId(e.target.value)}
+              className="bg-zinc-900 border border-zinc-700 text-zinc-300 text-[11px] font-bold rounded-xl px-3 py-2 outline-none focus:border-red-500 max-w-[260px]"
+              aria-label="Комната для управления"
+            >
+              <option value="">Все комнаты (только обзор)</option>
+              {sessions.map((s: any) => (
+                <option key={s.id} value={s.id}>
+                  {s.code} · {s.status === 'active' ? 'активна' : s.status === 'lobby' ? 'лобби' : 'завершена'}
+                </option>
+              ))}
+            </select>
+            <button onClick={() => fetchData(selectedSessionId)} disabled={loading}
+              className="text-[10px] font-black uppercase px-4 py-2 rounded-xl border border-zinc-700 text-zinc-400 hover:text-yellow-500 hover:border-yellow-500 transition-all disabled:opacity-40">
+              {loading ? '⏳' : '🔄 Обновить'}
+            </button>
             <Link href="/" className="text-[10px] font-black uppercase px-4 py-2 rounded-xl border border-zinc-700 text-zinc-400 hover:text-yellow-500 hover:border-yellow-500 transition-all">
               🏠 Сайт
             </Link>
@@ -362,12 +486,12 @@ export default function AdminPanel() {
                         </div>
                       </div>
                       <div className="flex gap-2 flex-wrap">
-                        <button onClick={() => adjustBalance(p.id, p.money)}
-                          className="px-3 py-1.5 bg-zinc-800 hover:bg-emerald-700 text-xs font-bold rounded-lg transition-all">💰±</button>
-                        <button onClick={() => openEditPlayer(p)}
-                          className="px-3 py-1.5 bg-zinc-800 hover:bg-blue-700 text-xs font-bold rounded-lg transition-all">✏️ Ред.</button>
-                        <button onClick={() => deletePlayer(p.id, p.name)}
-                          className="px-3 py-1.5 bg-zinc-800 hover:bg-red-700 text-xs font-bold rounded-lg transition-all">🗑</button>
+                        <button onClick={() => adjustBalance(p.id, p.money)} disabled={busy !== null}
+                          className="px-3 py-1.5 bg-zinc-800 hover:bg-emerald-700 text-xs font-bold rounded-lg transition-all disabled:opacity-40 disabled:cursor-not-allowed">💰±</button>
+                        <button onClick={() => openEditPlayer(p)} disabled={busy !== null}
+                          className="px-3 py-1.5 bg-zinc-800 hover:bg-blue-700 text-xs font-bold rounded-lg transition-all disabled:opacity-40 disabled:cursor-not-allowed">✏️ Ред.</button>
+                        <button onClick={() => deletePlayer(p.id, p.name)} disabled={busy !== null}
+                          className="px-3 py-1.5 bg-zinc-800 hover:bg-red-700 text-xs font-bold rounded-lg transition-all disabled:opacity-40 disabled:cursor-not-allowed">🗑</button>
                       </div>
                     </div>
                   </div>
@@ -416,8 +540,8 @@ export default function AdminPanel() {
                       <h3 className="font-black text-white">{player.name}</h3>
                       <span className="text-zinc-500 text-sm">({playerTerrs.length})</span>
                     </div>
-                    <button onClick={() => deleteAllTerritories(player.id, player.name)}
-                      className="text-xs bg-red-900/30 hover:bg-red-600 text-red-400 hover:text-white px-3 py-1.5 rounded-lg font-bold border border-red-800 hover:border-red-500 transition-all">
+                    <button onClick={() => deleteAllTerritories(player.id, player.name)} disabled={busy !== null}
+                      className="text-xs bg-red-900/30 hover:bg-red-600 text-red-400 hover:text-white px-3 py-1.5 rounded-lg font-bold border border-red-800 hover:border-red-500 transition-all disabled:opacity-40 disabled:cursor-not-allowed">
                       🗑 Удалить все
                     </button>
                   </div>
@@ -435,16 +559,16 @@ export default function AdminPanel() {
                             {t.has_capital && <span>⭐</span>}
                           </div>
                           <div className="flex gap-1 flex-wrap">
-                            <button onClick={() => toggleCapital(t)}
-                              className="text-[9px] bg-zinc-800 hover:bg-yellow-700 px-2 py-1 rounded-lg font-bold transition-all">
+                            <button onClick={() => toggleCapital(t)} disabled={busy !== null}
+                              className="text-[9px] bg-zinc-800 hover:bg-yellow-700 px-2 py-1 rounded-lg font-bold transition-all disabled:opacity-40 disabled:cursor-not-allowed">
                               {t.has_capital ? '★' : '☆'} Столица
                             </button>
-                            <button onClick={() => { setChangingOwner(t); setNewOwnerId(t.owner_id || '') }}
-                              className="text-[9px] bg-zinc-800 hover:bg-blue-700 px-2 py-1 rounded-lg font-bold transition-all">
+                            <button onClick={() => { setChangingOwner(t); setNewOwnerId(t.owner_id || '') }} disabled={busy !== null}
+                              className="text-[9px] bg-zinc-800 hover:bg-blue-700 px-2 py-1 rounded-lg font-bold transition-all disabled:opacity-40 disabled:cursor-not-allowed">
                               👤
                             </button>
-                            <button onClick={() => deleteTerritory(t.id)}
-                              className="text-[9px] bg-zinc-800 hover:bg-red-700 px-2 py-1 rounded-lg font-bold transition-all">
+                            <button onClick={() => deleteTerritory(t.id)} disabled={busy !== null}
+                              className="text-[9px] bg-zinc-800 hover:bg-red-700 px-2 py-1 rounded-lg font-bold transition-all disabled:opacity-40 disabled:cursor-not-allowed">
                               🗑
                             </button>
                           </div>
@@ -534,13 +658,13 @@ export default function AdminPanel() {
                     </div>
                     <div className="flex gap-2 flex-col">
                       {sess.status === 'active' && (
-                        <button onClick={() => endSession(sess)}
-                          className="px-5 py-3 bg-red-600 hover:bg-red-500 text-white font-black rounded-2xl text-sm transition-all active:scale-95 shadow-lg shadow-red-900/50">
+                        <button onClick={() => endSession(sess)} disabled={busy !== null}
+                          className="px-5 py-3 bg-red-600 hover:bg-red-500 text-white font-black rounded-2xl text-sm transition-all active:scale-95 shadow-lg shadow-red-900/50 disabled:opacity-40 disabled:cursor-not-allowed">
                           🏁 ЗАВЕРШИТЬ ИГРУ
                         </button>
                       )}
-                      <button onClick={() => deleteSession(sess.id)}
-                        className="px-5 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-400 font-bold rounded-2xl text-xs transition-all">
+                      <button onClick={() => deleteSession(sess.id)} disabled={busy !== null}
+                        className="px-5 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-400 font-bold rounded-2xl text-xs transition-all disabled:opacity-40 disabled:cursor-not-allowed">
                         🗑 Удалить
                       </button>
                     </div>
@@ -579,8 +703,8 @@ export default function AdminPanel() {
                 </div>
               </div>
               <div className="flex gap-3 pt-2">
-                <button onClick={() => setEditingPlayer(null)} className="flex-1 bg-zinc-800 hover:bg-zinc-700 py-3 rounded-xl font-bold text-sm transition-all">Отмена</button>
-                <button onClick={saveEditPlayer} className="flex-1 bg-blue-600 hover:bg-blue-500 text-white py-3 rounded-xl font-bold text-sm transition-all">Сохранить</button>
+                <button onClick={() => setEditingPlayer(null)} disabled={busy !== null} className="flex-1 bg-zinc-800 hover:bg-zinc-700 py-3 rounded-xl font-bold text-sm transition-all disabled:opacity-40">Отмена</button>
+                <button onClick={saveEditPlayer} disabled={busy !== null} className="flex-1 bg-blue-600 hover:bg-blue-500 text-white py-3 rounded-xl font-bold text-sm transition-all disabled:opacity-40 disabled:cursor-not-allowed">{busy === 'savePlayer' ? '⏳ Сохранение…' : 'Сохранить'}</button>
               </div>
             </div>
           </div>
@@ -606,8 +730,8 @@ export default function AdminPanel() {
               </button>
             </div>
             <div className="flex gap-3">
-              <button onClick={() => setChangingOwner(null)} className="flex-1 bg-zinc-800 py-3 rounded-xl font-bold text-sm">Отмена</button>
-              <button onClick={saveChangeOwner} className="flex-1 bg-blue-600 text-white py-3 rounded-xl font-bold text-sm">Сохранить</button>
+              <button onClick={() => setChangingOwner(null)} disabled={busy !== null} className="flex-1 bg-zinc-800 py-3 rounded-xl font-bold text-sm disabled:opacity-40">Отмена</button>
+              <button onClick={saveChangeOwner} disabled={busy !== null} className="flex-1 bg-blue-600 text-white py-3 rounded-xl font-bold text-sm disabled:opacity-40 disabled:cursor-not-allowed">{busy ? '⏳…' : 'Сохранить'}</button>
             </div>
           </div>
         </div>
@@ -623,8 +747,8 @@ export default function AdminPanel() {
               {players.filter(p => p.game_session_id === endingSession.id)
                 .sort((a, b) => b.money - a.money)
                 .map((p, i) => (
-                <button key={p.id} onClick={() => confirmEndSession(p.id)}
-                  className="w-full flex items-center justify-between p-4 rounded-2xl border border-zinc-700 bg-zinc-900 hover:border-yellow-500 hover:bg-yellow-500/10 font-bold text-sm transition-all text-white">
+                <button key={p.id} onClick={() => confirmEndSession(p.id)} disabled={busy !== null}
+                  className="w-full flex items-center justify-between p-4 rounded-2xl border border-zinc-700 bg-zinc-900 hover:border-yellow-500 hover:bg-yellow-500/10 font-bold text-sm transition-all text-white disabled:opacity-40 disabled:cursor-not-allowed">
                   <div className="flex items-center gap-3">
                     <span className="text-lg">{i === 0 ? '🥇' : i === 1 ? '🥈' : '🥉'}</span>
                     <div className="w-4 h-4 rounded-full" style={{ backgroundColor: p.color }}/>
@@ -635,9 +759,9 @@ export default function AdminPanel() {
               ))}
             </div>
             <div className="flex gap-3">
-              <button onClick={() => setEndingSession(null)} className="flex-1 bg-zinc-800 py-3 rounded-xl font-bold text-sm">Отмена</button>
-              <button onClick={() => confirmEndSession(null)}
-                className="flex-1 bg-red-600 hover:bg-red-500 text-white py-3 rounded-xl font-bold text-sm transition-all">
+              <button onClick={() => setEndingSession(null)} disabled={busy !== null} className="flex-1 bg-zinc-800 py-3 rounded-xl font-bold text-sm disabled:opacity-40">Отмена</button>
+              <button onClick={() => confirmEndSession(null)} disabled={busy !== null}
+                className="flex-1 bg-red-600 hover:bg-red-500 text-white py-3 rounded-xl font-bold text-sm transition-all disabled:opacity-40 disabled:cursor-not-allowed">
                 🤝 Ничья
               </button>
             </div>
@@ -688,9 +812,9 @@ export default function AdminPanel() {
                   <p className="text-3xl font-mono font-black text-white italic">${getCalc(editingStock).price}</p>
                 </div>
               </div>
-              <button onClick={saveChanges}
-                className="bg-white text-black px-12 py-4 rounded-2xl font-black uppercase italic hover:bg-red-600 hover:text-white transition-all active:scale-95">
-                Обновить
+              <button onClick={saveChanges} disabled={busy !== null}
+                className="bg-white text-black px-12 py-4 rounded-2xl font-black uppercase italic hover:bg-red-600 hover:text-white transition-all active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed">
+                {busy === 'saveChanges' ? '⏳ Обновляем…' : 'Обновить'}
               </button>
             </div>
           </div>

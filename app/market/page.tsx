@@ -1,20 +1,20 @@
 'use client'
 
 import { useEffect, useState, useRef } from 'react'
-import { createClient } from '@supabase/supabase-js'
 import Link from 'next/link'
 import FloatingChat from '../components/FloatingChat'
 import { toast } from '../components/Notifications'
-import { loadWallet, changeBalance, changeBalanceOf } from '@/lib/wallet'
+import { loadWallet } from '@/lib/wallet'
 import { MarketLogin } from './MarketLogin'
+// E-01: единый клиент Supabase — свой createClient давал вторую анонимную
+// сессию и второй WebSocket (гонка refresh-token → разлогин и потеря прогресса).
+import { supabase as sb } from '@/lib/supabase'
 
 // ==================== НАСТРОЙКИ ====================
-const sb = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-)
-
 const AVATARS = ['🏛️', '👑', '🦁', '🐉', '⚔️', '🛡️', '🌍', '🚀', '💎', '🔥', '🦅', '🐯', '🌊', '🏔️', '🎯', '⚡', '🌑', '🎪', '🦊', '🤴']
+
+// Колонки профиля, доступные клиенту (password_hash серверу не отдаётся)
+const PROFILE_COLS = 'id, username, balance, avatar, status, preferred_currency, created_at, owner_user_id'
 
 // Вспомогательные функции
 const toUSD = (a: number, r: number) => Math.round(a * r * 100) / 100
@@ -43,12 +43,25 @@ function NavBtn({ active, onClick, children, mobile }: any) {
   )
 }
 
-function DivCountdown({ s }: { s: number }) {
+function DivCountdown({ s, known }: { s: number; known: boolean }) {
+  // D-09: отсчёт реальный — от последней выплаты (dividend_rounds.last_payout) до периода 55 с,
+  // тот же try_lock('dividends', 55), из которого выдаёт run_dividends. Пока выплат не было —
+  // «ещё не было», а не выдуманный «60 сек».
+  const left = known ? Math.max(0, 55 - s) : null
   return (
     <span className="text-[9px] font-mono text-zinc-600">
-      💰 {Math.floor(s / 60)}:{String(s % 60).padStart(2, '0')}
+      💰 {left === null ? 'выплат ещё не было' : (left > 0 ? `следующая ~${String(left).padStart(2, '0')} с` : 'выплата сейчас')}
     </span>
   )
+}
+/** Секунд с момента time (или null, если времени нет/оно в будущем/старше суток) */
+function secSince(ts?: string | null): number | null {
+  if (!ts) return null
+  const t = new Date(ts).getTime()
+  if (!Number.isFinite(t)) return null
+  const d = (Date.now() - t) / 1000
+  if (d < -5 || d > 86400) return null
+  return Math.max(0, d)
 }
 
 // Мини-спарклайн
@@ -106,13 +119,20 @@ function CandleModal({ candles, name, onClose }: { candles: any[]; name: string;
           <div>
             <h3 className="text-lg font-black text-white uppercase">{name}</h3>
             <p className="text-[10px] text-zinc-500">
-              1 свеча = 30 сек · последние {candles.length} свечей
+              {candles.length >= 2
+                ? `Реальная история цен · последние ${candles.length} свечей`
+                : 'История цен ещё собирается — график появится после первых тиков рынка'}
             </p>
           </div>
           <button onClick={onClose} className="text-zinc-500 hover:text-white text-2xl font-bold">
             ✕
           </button>
         </div>
+        {candles.length < 2 ? (
+          <div className="h-[220px] flex items-center justify-center text-zinc-500 text-sm">
+            Недостаточно данных для графика
+          </div>
+        ) : (
         <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ height: 220 }} preserveAspectRatio="none">
           {grids.map((p, i) => {
             const y = toY(p)
@@ -155,6 +175,7 @@ function CandleModal({ candles, name, onClose }: { candles: any[]; name: string;
               )
             })()}
         </svg>
+        )}
         <div className="flex gap-4 mt-3 text-[10px]">
           {[
             ['O', last?.open, 'text-zinc-400'],
@@ -194,6 +215,10 @@ export default function Home() {
   const [tooltipStock, setTooltipStock] = useState<string | null>(null)
   const [isMobile, setIsMobile] = useState(false)
   const [stockCandles, setStockCandles] = useState<Record<number, any[]>>({})
+  // E-10: права администратора подтверждаются серверной функцией is_admin(),
+  // пока ответа нет или вернулся не true — ссылка на админку не рендерится.
+  const [isAdmin, setIsAdmin] = useState(false)
+  const adminCheckRef = useRef(0)
 
   // Валюты
   const [currencies, setCurrencies] = useState<any[]>([])
@@ -202,9 +227,13 @@ export default function Home() {
   // Дивиденды
   const divTimerRef = useRef<NodeJS.Timeout | null>(null)
   const cntRef = useRef<NodeJS.Timeout | null>(null)
-  const [divCountdown, setDivCountdown] = useState(60)
+  // D-09: реальный штамп времени последней выплаты дивидендов с сервера (dividend_rounds.last_payout)
   const [lastDivPayout, setLastDivPayout] = useState<string | null>(null)
-  const secRef = useRef(60)
+  const lastDivRef = useRef<string | null>(null)
+  lastDivRef.current = lastDivPayout
+  const [tickNow, setTickNow] = useState(0)
+  const divCountdown = Math.floor(secSince(lastDivPayout) ?? 0)
+  const divKnown = secSince(lastDivPayout) !== null
 
   // IPO
   const [stockName, setStockName] = useState('')
@@ -227,10 +256,29 @@ export default function Home() {
 
   const unread = notifications.filter((n) => !n.is_read).length
 
+  // E-10: спрашиваем сервер о правах при открытии биржи / смене аккаунта.
+  // Устаревший ответ прошлой проверки игнорируется, ошибка трактуется как «не админ».
+  const checkAdmin = async (pid: string | null) => {
+    const checkId = ++adminCheckRef.current
+    if (!pid) { setIsAdmin(false); return }
+    try {
+      const { data, error } = await sb.rpc('is_admin')
+      if (checkId !== adminCheckRef.current) return
+      if (error && !/function|schema cache/i.test(error.message)) console.error('is_admin:', error.message)
+      setIsAdmin(!error && data === true)
+    } catch (e) {
+      if (checkId !== adminCheckRef.current) return
+      console.error('is_admin:', e)
+      setIsAdmin(false)
+    }
+  }
+
   // ========== Загрузка данных ==========
   const fetchData = async () => {
     const pid = localStorage.getItem('selectedPlayerId')
-    const { data: pls } = await sb.from('profiles').select('*').order('username')
+    void checkAdmin(pid)
+    // password_hash закрыт от чтения — выбираем колонки явно (select('*') теперь недоступен)
+    const { data: pls } = await sb.from('profiles').select(PROFILE_COLS).order('username')
     if (pls) setAllPlayers(pls)
     if (!pid) return setPlayer(null)
 
@@ -243,7 +291,7 @@ export default function Home() {
       { data: cur },
       { data: hold },
     ] = await Promise.all([
-      sb.from('profiles').select('*').eq('id', pid).single(),
+      sb.from('profiles').select(PROFILE_COLS).eq('id', pid).single(),
       sb.from('stocks').select('*').order('id', { ascending: false }),
       sb.from('user_stocks').select('*, stocks(*)').eq('user_id', pid),
       sb.from('stock_transactions')
@@ -268,6 +316,22 @@ export default function Home() {
       setProfileStatus(p.status || '')
     }
     if (s) setStocks(s)
+    // D-09: реальный момент последней выплаты дивидендов — из dividend_rounds.last_payout
+    {
+      const { data: rounds } = await sb
+        .from('dividend_rounds')
+        .select('last_payout')
+        .not('last_payout', 'is', null)
+      const latest = (rounds || [])
+        .map((r: any) => r.last_payout as string | null)
+        .filter((x: string | null): x is string => !!x)
+        .sort()
+        .pop() || null
+      if (latest && (!lastDivRef.current || new Date(latest).getTime() > new Date(lastDivRef.current).getTime())) {
+        lastDivRef.current = latest
+        setLastDivPayout(latest)
+      }
+    }
     if (port) setPortfolio(port.filter((i: any) => i.stocks !== null))
     if (tx) setTransactions(tx)
     if (notifs) setNotifications(notifs)
@@ -339,53 +403,61 @@ export default function Home() {
       .order('created_at', { ascending: false })
       .limit(60)
 
+    // D-10: только реальные точки stock_price_history. Случайных чисел в графике нет —
+    // у всех игроков одинаковые свечи. Если истории ещё мало (< 2 точек), возвращаем
+    // пустой массив, и график показывает «История ещё собирается».
     let candles: any[] = []
     if (hist && hist.length >= 2) {
-      const sorted = [...hist].reverse()
+      const sorted = [...hist]
+        .map((h) => ({ price: Number(h.price) || 0, created_at: h.created_at as string }))
+        .reverse()
       for (let i = 0; i < sorted.length - 1; i++) {
         const a = sorted[i]
         const b = sorted[i + 1]
+        if (!(a.price > 0) || !(b.price > 0)) continue
         candles.push({
-          time: a.created_at,
+          time: b.created_at,
           open: a.price,
           close: b.price,
-          high: Math.max(a.price, b.price) * (1 + Math.random() * 0.008),
-          low: Math.min(a.price, b.price) * (1 - Math.random() * 0.008),
+          high: Math.max(a.price, b.price),
+          low: Math.min(a.price, b.price),
         })
       }
-    } else {
-      let p = price
-      const now = Date.now()
-      for (let i = 40; i >= 0; i--) {
-        const open = p
-        const d = (Math.random() * 2 - 1) * p * 0.08 * Math.random()
-        const close = Math.max(p * 0.1, open + d)
-        candles.push({
-          time: new Date(now - i * 30000).toISOString(),
-          open: Math.round(open * 100) / 100,
-          close: Math.round(close * 100) / 100,
-          high: Math.max(open, close) * (1 + Math.random() * 0.01),
-          low: Math.min(open, close) * (1 - Math.random() * 0.01),
-        })
-        p = close
-      }
+    } else if (price > 0) {
+      // одна фактическая точка (текущая цена акции) — график покажет её, когда появится пара
+      candles = [{ time: new Date().toISOString(), open: price, close: price, high: price, low: price }]
     }
     setStockCandles((prev) => ({ ...prev, [stockId]: candles }))
     return candles
   }
 
-  // ========== Тик цен акций (теперь ±30%) ==========
-  const tickStockPrices = async () => {
-    const { data: allS } = await sb.from('stocks').select('id, price, base_price')
-    if (!allS) return
-    for (const s of allS) {
-      const maxDelta = s.price * 0.3 // ±30% за тик
-      const delta = (Math.random() * 2 - 1) * maxDelta * Math.random()
-      const newPrice = Math.max(1, Math.round((s.price + delta) * 100) / 100)
-      await sb.from('stocks').update({ price: newPrice }).eq('id', s.id)
-      await sb
-        .from('stock_price_history')
-        .insert([{ stock_id: s.id, price: newPrice, change_percent: Math.round((delta / s.price) * 10000) / 100 }])
+  const tradeBusyRef = useRef(false)
+
+  // D-10: актуальные котировки для обновления мини-графиков по событиям realtime
+  const stocksRef = useRef<any[]>([])
+  stocksRef.current = stocks
+  const loadStockCandlesRef = useRef(loadStockCandles)
+  loadStockCandlesRef.current = loadStockCandles
+
+  // D-10: при загрузке списка акций подтягиваем реальную историю для спарклайнов.
+  // Зависимость — строка «id:цена:последняя точка», чтобы не перечитывать историю на каждый обычный refetch.
+  const lastCandleKey = stocks.map((s) => `${s.id}:${s.price}:${(stockCandles[s.id]?.at(-1)?.time ?? '')}`).join('|')
+  useEffect(() => {
+    stocksRef.current.forEach((s) => {
+      const cached = stockCandles[s.id] || []
+      // если кэш уже есть — не дёргаем запрос, пока цена не изменилась
+      if (cached.length < 2 || cached[cached.length - 1].close !== s.price) {
+        loadStockCandlesRef.current(s.id, s.price)
+      }
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lastCandleKey])
+
+  // A-20: Движение цен акций и валют выполняется серверной функцией run_market_ticks()
+  const tickMarketOnServer = async () => {
+    const { error } = await sb.rpc('run_market_ticks')
+    if (error && !/function|schema cache/i.test(error.message)) {
+      console.error('run_market_ticks:', error)
     }
   }
 
@@ -407,23 +479,9 @@ export default function Home() {
       return
     }
     if (data && (data as any).ok) {
-      setLastDivPayout(new Date().toLocaleTimeString('ru'))
-      secRef.current = 60
+      const ts = new Date().toISOString()
+      setLastDivPayout(ts)
       fetchData()
-    }
-  }
-
-  // ========== Тик цен валют ==========
-  const tickCurrencyPrices = async () => {
-    const { data: curs } = await sb
-      .from('custom_currencies')
-      .select('id, current_rate, total_supply')
-      .eq('is_active', true)
-    if (!curs?.length) return
-    for (const c of curs) {
-      const delta = (Math.random() * 2 - 1) * c.current_rate * 0.02 * Math.random()
-      const newRate = Math.max(0.0001, Math.round((c.current_rate + delta) * 100000) / 100000)
-      await sb.from('custom_currencies').update({ current_rate: newRate }).eq('id', c.id)
     }
   }
 
@@ -437,60 +495,40 @@ export default function Home() {
     // запросов в секунду и бесконечные перерисовки. Теперь слушаем
     // только нужные таблицы и объединяем частые события.
     let reloadTimer: ReturnType<typeof setTimeout> | null = null
+    let candlesTimer: ReturnType<typeof setTimeout> | null = null
     const scheduleReload = () => {
       if (reloadTimer) clearTimeout(reloadTimer)
       reloadTimer = setTimeout(() => fetchData(), 700)
+      // D-10: при изменении цен перерисовываем мини-графики из stock_price_history
+      if (candlesTimer) clearTimeout(candlesTimer)
+      candlesTimer = setTimeout(() => {
+        stocksRef.current.forEach((s) => { loadStockCandlesRef.current(s.id, s.price) })
+      }, 1200)
     }
     const ch = sb
       .channel('main-rt')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'stocks' }, scheduleReload)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'stock_price_history' }, scheduleReload)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'user_stocks' }, scheduleReload)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, scheduleReload)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'custom_currencies' }, scheduleReload)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'currency_holdings' }, scheduleReload)
       .subscribe()
 
-    cntRef.current = setInterval(() => {
-      secRef.current = Math.max(0, secRef.current - 1)
-      setDivCountdown(secRef.current)
-      if (secRef.current <= 0) secRef.current = 60
-    }, 1000)
-
-    // ВАЖНО: эти задачи нельзя выполнять в каждом клиенте — иначе при
-    // 4 игроках дивиденды платятся 4 раза, а цены двигаются 4 раза.
-    // Перед работой просим у базы блокировку: её получит только ОДИН клиент.
-    const withLock = async (name: string, seconds: number, fn: () => Promise<void>) => {
-      try {
-        const { data: got, error } = await sb.rpc('try_lock', { p_name: name, p_seconds: seconds })
-        if (error) {
-          if (/function|schema cache/i.test(error.message)) {
-            console.error('⚠ Запустите supabase-fix-economy.sql — иначе дивиденды и цены не работают.')
-          }
-          return
-        }
-        if (!got) return
-        await fn()
-      } catch (e) { console.error('locked task error:', e) }
-    }
+    // D-09: выплаты и расчёт отсчёта — только на сервере; локальный фейковый счётчик «60 сек» удалён.
+    // cntRef лишь перерисовывает DivCountdown по реальному last_payout раз в секунду.
+    cntRef.current = setInterval(() => setTickNow((n) => n + 1), 1000)
 
     divTimerRef.current = setInterval(() => {
-      // Блокировку для дивидендов берёт САМА серверная функция run_dividends().
-      // Брать её здесь повторно нельзя — второй запрос на ту же блокировку
-      // вернёт false, и дивиденды не выполнятся никогда.
       processDividends()
-      withLock('currency_prices', 55, tickCurrencyPrices)
     }, 60000)
-
-    const stockTicker = setInterval(() => {
-      withLock('stock_prices', 25, tickStockPrices)
-    }, 30000)
 
     return () => {
       sb.removeChannel(ch)
       if (reloadTimer) clearTimeout(reloadTimer)
+      if (candlesTimer) clearTimeout(candlesTimer)
       if (divTimerRef.current) clearInterval(divTimerRef.current)
       if (cntRef.current) clearInterval(cntRef.current)
-      clearInterval(stockTicker)
     }
   }, [])
 
@@ -535,7 +573,7 @@ export default function Home() {
   }
 
   const markAllRead = async () => {
-    await sb.from('notifications').update({ is_read: true }).eq('player_id', player.id).eq('is_read', false)
+    await sb.rpc('mark_my_notifications_read', { p_actor_id: player.id })
     fetchData()
   }
 
@@ -559,78 +597,46 @@ export default function Home() {
 
   const executeBuy = async () => {
     if (!buyModal || !player) return
+    if (tradeBusyRef.current) return
     const { stock, qty } = buyModal
     const totalUSD = stock.price * qty
-
-    // ── КОМИССИЯ БИРЖИ 2% ──
-    // Эти деньги исчезают из игры (не достаются никому).
-    // Так экономика не инфлирует от бесконечной перепродажи.
-    const FEE_RATE = 0.02
-    const fee = Math.round(totalUSD * FEE_RATE * 100) / 100
-    const toSeller = Math.round((totalUSD - fee) * 100) / 100
 
     if (isCustomCur) {
       const h = myHoldings.find((h: any) => h.custom_currencies?.ticker === player.preferred_currency)
       if (!h) return toast.error('Валюта не найдена!')
       const needed = fromUSD(totalUSD, h.custom_currencies.current_rate)
       if (h.amount < needed) return toast.error(`Нужно ${needed} ${player.preferred_currency}, у вас ${h.amount}`)
-      await sb.from('currency_holdings').update({ amount: h.amount - needed }).eq('id', h.id)
-      if (stock.owner_id) {
-        // Продавцу — за вычетом комиссии (она сгорает)
-        await changeBalanceOf(stock.owner_id, toSeller)
-      }
     } else {
       if (player.balance < totalUSD) return toast.error(`Нужно $${totalUSD}`)
-      // Списываем через общий кошелёк (карта + биржа)
-      await changeBalance(-totalUSD)
-      if (stock.owner_id) {
-        await changeBalanceOf(stock.owner_id, toSeller)
-      }
     }
 
-    const ex = portfolio.find((p) => p.stock_id === stock.id)
-    if (ex) {
-      await sb.from('user_stocks').update({ quantity: ex.quantity + qty }).eq('id', ex.id)
-    } else {
-      await sb
-        .from('user_stocks')
-        .insert([{ user_id: player.id, stock_id: stock.id, quantity: qty, buy_price: stock.price }])
-    }
-    await sb.from('stock_transactions').insert([
-      {
-        // В схеме колонка называется user_id, а не buyer_id.
-        // Из-за опечатки insert падал и история сделок всегда была пустой.
-        user_id: player.id,
-        stock_id: stock.id,
-        quantity: qty,
-        price_per_share: stock.price,
-        total_amount: totalUSD,
-        transaction_type: 'buy',
-      },
-    ])
-    if (stock.owner_id && stock.owner_id !== player.id) {
-      await sb.from('notifications').insert([
-        {
-          player_id: stock.owner_id,
-          notification_type: 'trade',
-          title: 'Ваши акции купили!',
-          message: `${player.username} купил ${qty}×${stock.name} за $${totalUSD}`,
-          priority: 'medium',
-        },
-      ])
-    }
-    if (stock.dividend_percent > 0) {
-      const { data: er } = await sb
-        .from('dividend_rounds')
-        .select('stock_id')
-        .eq('stock_id', stock.id)
-        .maybeSingle()
-      if (!er) {
-        await sb.from('dividend_rounds').insert([{ stock_id: stock.id, last_round: 0, is_paused: false }])
+    tradeBusyRef.current = true
+    try {
+      const { data: res, error } = await sb.rpc('market_buy_stock', {
+        p_stock_id: stock.id,
+        p_qty: qty,
+        p_pay_currency: isCustomCur ? player.preferred_currency : 'USD',
+        p_actor_id: player.id,
+      })
+      if (error) {
+        toast.error(/function|schema cache/i.test(error.message) ? 'Запустите supabase-p0-complete.sql' : 'Ошибка покупки: ' + error.message)
+        return
       }
+      if (!(res as any)?.ok) {
+        const r = (res as any)?.reason
+        toast.error(
+          r === 'own_stock' ? 'Нельзя купить свою акцию!' :
+          r === 'no_funds' || r === 'no_currency_funds' ? 'Недостаточно средств для покупки!' :
+          'Не удалось купить акции'
+        )
+        return
+      }
+      toast.success(`Куплено ${qty}×${stock.name}`)
+      setBuyModal(null)
+      fetchData()
+    } finally {
+      tradeBusyRef.current = false
     }
-    setBuyModal(null)
-    fetchData()
   }
 
   // ========== Продажа акций ==========
@@ -638,44 +644,42 @@ export default function Home() {
 
   const executeSell = async () => {
     if (!sellModal || !player) return
+    if (tradeBusyRef.current) return
     const { item, qty } = sellModal
     if (qty > item.quantity) return toast.error(`У вас только ${item.quantity} акций`)
-    const totalUSD = item.stocks.price * qty
 
-    // Начисляем через общий кошелёк (карта + биржа)
-    await changeBalance(totalUSD)
-
-    if (qty === item.quantity) {
-      await sb.from('user_stocks').delete().eq('id', item.id)
-    } else {
-      await sb.from('user_stocks').update({ quantity: item.quantity - qty }).eq('id', item.id)
+    tradeBusyRef.current = true
+    try {
+      const { data: res, error } = await sb.rpc('market_sell_stock', {
+        p_stock_id: item.stock_id,
+        p_qty: qty,
+        p_actor_id: player.id,
+      })
+      if (error) {
+        toast.error(/function|schema cache/i.test(error.message) ? 'Запустите supabase-p0-complete.sql' : 'Ошибка продажи: ' + error.message)
+        return
+      }
+      if (!(res as any)?.ok) {
+        const r = (res as any)?.reason
+        toast.error(
+          r === 'not_enough_shares' ? 'Недостаточно акций в портфеле!' :
+          r === 'no_liquidity'      ? `Нет покупателя на ${qty} шт. (система готова выкупить до ${(res as any)?.available_mm ?? 0}) — попробуйте меньше или дождитесь покупок других игроков` :
+          'Не удалось продать акции'
+        )
+        return
+      }
+      toast.success(`Продано ${qty}×${item.stocks?.name || ''} (+$${(res as any)?.payout ?? 0})`)
+      setSellModal(null)
+      fetchData()
+    } finally {
+      tradeBusyRef.current = false
     }
-    await sb.from('stock_transactions').insert([
-      {
-        user_id: player.id,
-        stock_id: item.stock_id,
-        quantity: qty,
-        price_per_share: item.stocks.price,
-        total_amount: totalUSD,
-        transaction_type: 'sell',
-      },
-    ])
-    await sb.from('notifications').insert([
-      {
-        player_id: player.id,
-        notification_type: 'trade',
-        title: '💰 Акции проданы',
-        message: `Продано ${qty}×${item.stocks.name} за $${totalUSD.toLocaleString()}`,
-        priority: 'low',
-      },
-    ])
-    setSellModal(null)
-    fetchData()
   }
 
   // ========== Создание акции (IPO) ==========
   const handleCreateStock = async (e: any) => {
     e.preventDefault()
+    if (tradeBusyRef.current) return
     const price = parseInt(stockPrice)
     if (!stockName || isNaN(price)) return toast.warning('Заполните все поля!')
     // Цена должна быть положительной: при отрицательной цене
@@ -683,91 +687,72 @@ export default function Home() {
     if (price <= 0) return toast.error('Цена акции должна быть больше нуля!')
     if (price > 10_000_000) return toast.error('Слишком большая цена акции.')
     if (player.balance < price) return toast.error(`Нужно $${price}`)
-    const { error, data: ns } = await sb
-      .from('stocks')
-      .insert([
-        {
-          name: stockName.toUpperCase(),
-          price,
-          base_price: price,
-          type: stockType,
-          dividends: withDiv ? 1 : 0,
-          dividend_percent: withDiv ? divPct : 0,
-          dividend_rounds: withDiv && !divInfinite ? divRounds : null,
-          dividend_infinite: withDiv ? divInfinite : false,
-          owner_id: player.id,
-        },
-      ])
-      .select()
-      .single()
-    if (error) return toast.error('Ошибка: ' + error.message)
-    // Через общий кошелёк, иначе деньги разойдутся с картой
-    await changeBalance(-price)
-    if (withDiv && ns) {
-      await sb.from('dividend_rounds').insert([{ stock_id: ns.id, last_round: 0, is_paused: false }])
+
+    tradeBusyRef.current = true
+    try {
+      const { data: res, error } = await sb.rpc('market_create_stock', {
+        p_name: stockName.trim().toUpperCase(),
+        p_price: price,
+        p_type: stockType,
+        p_with_div: withDiv,
+        p_div_pct: withDiv ? divPct : 0,
+        p_div_rounds: withDiv && !divInfinite ? divRounds : null,
+        p_div_infinite: withDiv ? divInfinite : false,
+        p_actor_id: player.id,
+      })
+      if (error) return toast.error(/function|schema cache/i.test(error.message) ? 'Запустите supabase-p0-complete.sql' : 'Ошибка: ' + error.message)
+      if (!(res as any)?.ok) {
+        return toast.error((res as any)?.reason === 'no_funds' ? `Недостаточно средств (нужно $${price})` : 'Не удалось выпустить акцию')
+      }
+      toast.success(`Акция ${stockName.toUpperCase()} выпущена на биржу!`)
+      setStockName('')
+      setStockPrice('')
+      setWithDiv(false)
+      await fetchData()
+      setTab('market')
+    } finally {
+      tradeBusyRef.current = false
     }
-    const { data: allP } = await sb.from('profiles').select('id')
-    if (allP) {
-      await sb.from('notifications').insert(
-        allP.map((p: any) => ({
-          player_id: p.id,
-          notification_type: 'info',
-          title: '🔥 IPO!',
-          message: `${player.username} выпустил "${stockName.toUpperCase()}" по $${price}`,
-          priority: 'medium',
-        }))
-      )
-    }
-    setStockName('')
-    setStockPrice('')
-    setWithDiv(false)
-    await fetchData()
-    setTab('market')
   }
 
   // ========== Покупка валюты ==========
   const executeCurrencyBuy = async () => {
     if (!currencyBuyModal || !player || !currencyBuyAmt) return
+    if (tradeBusyRef.current) return
     const cur = currencyBuyModal
     const amount = parseFloat(currencyBuyAmt)
     if (isNaN(amount) || amount <= 0) return
     const cost = toUSD(amount, cur.current_rate)
     if (player.balance < cost) return toast.error(`Нужно $${cost}!`)
 
-    // Через общий кошелёк, иначе деньги разойдутся с картой
-    await changeBalance(-cost)
-    if (cur.owner_id) {
-      await changeBalanceOf(cur.owner_id, cost)
+    tradeBusyRef.current = true
+    try {
+      const { data: res, error } = await sb.rpc('market_buy_currency', {
+        p_currency_id: cur.id,
+        p_amount: amount,
+        p_actor_id: player.id,
+      })
+      if (error) {
+        toast.error(/function|schema cache/i.test(error.message) ? 'Запустите supabase-p0-complete.sql' : 'Ошибка: ' + error.message)
+        return
+      }
+      if (!(res as any)?.ok) {
+        const r = (res as any)?.reason
+        toast.error(
+          r === 'own_currency'        ? 'Нельзя покупать собственную валюту!' :
+          r === 'insufficient_supply' ? `У эмитента доступно только ${(res as any)?.available ?? 0} ${cur.ticker}` :
+          r === 'no_funds'            ? `Недостаточно USD (нужно $${cost})` :
+          'Не удалось купить валюту'
+        )
+        return
+      }
+      toast.success(`Куплено ${amount} ${cur.ticker}`)
+      setCurrencyBuyModal(null)
+      setCurrencyBuyAmt('')
+      fetchData()
+    } finally {
+      tradeBusyRef.current = false
     }
-
-    const ex = myHoldings.find((h: any) => h.currency_id === cur.id)
-    if (ex) {
-      await sb.from('currency_holdings').update({ amount: ex.amount + amount }).eq('id', ex.id)
-    } else {
-      await sb.from('currency_holdings').insert([{ user_id: player.id, currency_id: cur.id, amount }])
-    }
-    await sb.from('currency_transactions').insert([
-      {
-        from_user_id: cur.owner_id,
-        to_user_id: player.id,
-        currency_id: cur.id,
-        amount,
-        rate_at_time: cur.current_rate,
-        usd_equivalent: cost,
-        tx_type: 'buy',
-      },
-    ])
-    // total_supply может быть 0 — тогда деление давало Infinity
-    // и курс мгновенно прыгал в максимум. Считаем только при валидных данных.
-    const supply = Number(cur.total_supply) || 0
-    const rate0  = Number(cur.current_rate) || 0
-    const nr = supply > 0
-      ? Math.min(10, rate0 * (1 + (amount / supply) * 0.5))
-      : rate0
-    await sb.from('custom_currencies').update({ current_rate: Math.round(nr * 10000) / 10000 }).eq('id', cur.id)
-    setCurrencyBuyModal(null)
-    setCurrencyBuyAmt('')
-    fetchData()
   }
 
   const setPreferred = async (ticker: string) => {
@@ -921,7 +906,7 @@ export default function Home() {
                 {netDiv > 0 && (
                   <p className="text-[9px] font-mono text-purple-400">+${netDiv}/мин</p>
                 )}
-                <DivCountdown s={divCountdown} />
+                <DivCountdown s={divCountdown} known={divKnown} />
               </div>
               <div className="h-8 w-[1px] bg-zinc-700" />
 
@@ -980,12 +965,16 @@ export default function Home() {
 
               {/* Админ / Выход */}
               <div className="flex flex-col gap-1 ml-1">
-                <a href="/admin" className="text-[9px] text-red-500 font-bold uppercase hover:underline">
-                  Админ
-                </a>
+                {isAdmin && (
+                  <a href="/admin" className="text-[9px] text-red-500 font-bold uppercase hover:underline">
+                    Админ
+                  </a>
+                )}
                 <button
                   onClick={() => {
                     localStorage.removeItem('selectedPlayerId')
+                    adminCheckRef.current++
+                    setIsAdmin(false)
                     setPlayer(null)
                   }}
                   className="text-[9px] text-zinc-500 font-bold uppercase hover:text-white"
@@ -1229,7 +1218,7 @@ export default function Home() {
                       +${netDiv.toFixed(2)}/мин
                     </p>
                     <p className="text-xs text-zinc-500 mt-1">
-                      Следующая выплата <DivCountdown s={divCountdown} />
+                      Следующая выплата <DivCountdown s={divCountdown} known={divKnown} />
                     </p>
                   </div>
                 )}

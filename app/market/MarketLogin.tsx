@@ -15,13 +15,10 @@ interface Props {
   onEnter: (id: string) => void
 }
 
-// Простейший хеш пароля (не хранить пароль в открытом виде).
-// Для игры этого достаточно; для реальных денег нужен bcrypt на сервере.
-async function hashPassword(pw: string): Promise<string> {
-  const data = new TextEncoder().encode(pw + '::nexus-trade')
-  const buf = await crypto.subtle.digest('SHA-256', data)
-  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('')
-}
+// Пароли хешируются НА СЕРВЕРЕ (bcrypt, функции market_register_profile /
+// market_login_profile). Клиент хеш не знает и не получает: колонка
+// profiles.password_hash закрыта от чтения.
+const DB_HINT = 'База не обновлена: запустите supabase-b-complete.sql в Supabase (SQL Editor).'
 
 export function MarketLogin({ onEnter }: Props) {
   const [mode, setMode] = useState<'choose' | 'create' | 'login'>('choose')
@@ -45,28 +42,20 @@ export function MarketLogin({ onEnter }: Props) {
     setBusy(true); setError('')
     const uid = await ensureAuth()
     if (!uid) { setError('Не удалось войти в аккаунт (включите Anonymous sign-ins в Supabase)'); setBusy(false); return }
-    const { data: player } = await supabase
-      .from('players').select('money').eq('id', mapPlayer.id).maybeSingle()
 
-    // Ищем существующий профиль; связь по id = id игрока карты
-    const { data: existing } = await supabase
-      .from('profiles').select('id').eq('id', mapPlayer.id).maybeSingle()
-
-    if (existing) {
-      localStorage.setItem('selectedPlayerId', mapPlayer.id)
-      onEnter(mapPlayer.id)
+    // Профиль (id = id игрока карты) создаёт и привязывает сервер
+    const { data: res, error: err } = await supabase.rpc('market_register_map_profile', {
+      p_player_id: mapPlayer.id,
+    })
+    if (err || !(res as any)?.ok) {
+      setError(
+        err
+          ? (/function|schema cache/i.test(err.message) ? DB_HINT : 'Не удалось создать профиль: ' + err.message)
+          : 'Не удалось создать профиль'
+      )
       setBusy(false)
       return
     }
-
-    const { error: err } = await supabase.from('profiles').insert([{
-      id: mapPlayer.id,
-      username: mapPlayer.name,
-      balance: player?.money ?? 10000,
-      avatar: '🏛️',
-      owner_user_id: uid,
-    }])
-    if (err) { setError('Не удалось создать профиль: ' + err.message); setBusy(false); return }
 
     localStorage.setItem('selectedPlayerId', mapPlayer.id)
     onEnter(mapPlayer.id)
@@ -82,21 +71,30 @@ export function MarketLogin({ onEnter }: Props) {
     setBusy(true); setError('')
     const uid = await ensureAuth()
     if (!uid) { setError('Не удалось войти в аккаунт (включите Anonymous sign-ins в Supabase)'); setBusy(false); return }
-    const { data: dup } = await supabase
-      .from('profiles').select('id').ilike('username', n).maybeSingle()
-    if (dup) { setError('Такое имя уже занято'); setBusy(false); return }
 
-    const { data, error: err } = await supabase.from('profiles').insert([{
-      username: n,
-      password_hash: await hashPassword(pw),
-      balance: 10000,
-      avatar: '🏛️',
-      owner_user_id: uid,
-    }]).select().single()
-
-    if (err || !data) { setError('Ошибка создания: ' + (err?.message || '')); setBusy(false); return }
-    localStorage.setItem('selectedPlayerId', data.id)
-    onEnter(data.id)
+    const { data: res, error: err } = await supabase.rpc('market_register_profile', {
+      p_username: n,
+      p_password: pw,
+    })
+    if (err) {
+      setError(/function|schema cache/i.test(err.message) ? DB_HINT : 'Ошибка создания: ' + err.message)
+      setBusy(false)
+      return
+    }
+    if (!(res as any)?.ok) {
+      const r = (res as any)?.reason
+      setError(
+        r === 'taken'        ? 'Такое имя уже занято' :
+        r === 'bad_username' ? 'Имя: от 2 до 24 символов' :
+        r === 'bad_password' ? 'Пароль: от 4 до 72 символов' :
+        'Не удалось создать аккаунт'
+      )
+      setBusy(false)
+      return
+    }
+    const profileId = String((res as any).profile_id)
+    localStorage.setItem('selectedPlayerId', profileId)
+    onEnter(profileId)
     setBusy(false)
   }
 
@@ -106,24 +104,36 @@ export function MarketLogin({ onEnter }: Props) {
     if (!n || !pw) { setError('Введите имя и пароль'); return }
     setBusy(true); setError('')
 
-    const { data } = await supabase
-      .from('profiles').select('id, password_hash').ilike('username', n).maybeSingle()
+    const uid = await ensureAuth()
+    if (!uid) { setError('Не удалось войти в аккаунт'); setBusy(false); return }
 
-    if (!data) { setError('Аккаунт не найден'); setBusy(false); return }
-    const hash = await hashPassword(pw)
-if (!data.password_hash) {
-  setError('Для этого аккаунта пароль ещё не установлен.')
-  setBusy(false)
-  return
-}
-
-if (data.password_hash !== hash) {
-  setError('Неверный пароль')
-  setBusy(false)
-  return
-}
-    localStorage.setItem('selectedPlayerId', data.id)
-    onEnter(data.id)
+    const { data: loginRes, error: loginErr } = await supabase.rpc('market_login_profile', {
+      p_username: n,
+      p_password: pw,
+    })
+    if (loginErr) {
+      setError(
+        /function|schema cache/i.test(loginErr.message)
+          ? DB_HINT
+          : 'Ошибка входа: ' + loginErr.message
+      )
+      setBusy(false)
+      return
+    }
+    if (!(loginRes as any)?.ok) {
+      const r = (loginRes as any)?.reason
+      setError(
+        r === 'not_found'   ? 'Аккаунт не найден' :
+        r === 'no_password' ? 'Для этого аккаунта пароль не установлен.' :
+        r === 'locked'      ? `Слишком много попыток. Повторите через ${(loginRes as any)?.retry_in ?? 60} с.` :
+        'Неверный пароль'
+      )
+      setBusy(false)
+      return
+    }
+    const profileId = String((loginRes as any).profile_id)
+    localStorage.setItem('selectedPlayerId', profileId)
+    onEnter(profileId)
     setBusy(false)
   }
 

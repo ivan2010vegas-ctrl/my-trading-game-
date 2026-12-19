@@ -86,8 +86,10 @@ export async function changeBalance(delta: number): Promise<number | null> {
     if (error) { reportRpcError('spend_my_resources', error); return null }
     if (ok !== true) return null            // не хватило денег
   } else {
-    const { error } = await supabase.rpc('add_my_resources', { d_money: amount })
-    if (error) { reportRpcError('add_my_resources', error); return null }
+    // A-20 / D-01: Прямое начисление денег клиентом запрещено (add_my_resources отозвана).
+    // Любое зачисление выполняется только внутри целевых серверных RPC (продажа акций/сырья, налоги).
+    console.error('changeBalance(+): прямое начисление денег с клиента запрещено; используйте серверную RPC.')
+    return null
   }
   const w = await loadWallet()
   return w.balance

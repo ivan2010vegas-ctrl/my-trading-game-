@@ -11,10 +11,7 @@
 // игроков и вкладок.
 import { useEffect, useRef } from 'react'
 import { supabase } from '@/lib/supabase'
-import { COMMODITIES } from '@/lib/commodities'
 import { ensureAuth } from '@/lib/auth'
-
-const TICK_SECONDS = 30
 
 export default function MarketEngine() {
   const busy = useRef(false)
@@ -26,70 +23,22 @@ export default function MarketEngine() {
       if (busy.current || stopped) return
 
       const sessionId = localStorage.getItem('gameSessionId')
-      if (!sessionId) return
+      const profileId = localStorage.getItem('selectedPlayerId')
+      if (!sessionId && !profileId) return
 
       busy.current = true
       try {
         const uid = await ensureAuth()
         if (!uid) return
 
-        // Спрашиваем блокировку: true получит только один клиент
-        const { data: gotLock, error: lockErr } = await supabase.rpc('try_lock', {
-          p_name: 'market_prices',
-          p_seconds: TICK_SECONDS - 5,
-        })
-        if (lockErr) {
-          if (/function|schema cache/i.test(lockErr.message)) {
-            console.error('⚠ Запустите supabase-fix-economy.sql — иначе цены не двигаются.')
-          }
-          return
-        }
-        if (!gotLock) return   // другой клиент уже обновил цены
-
-        const { data: cur } = await supabase.from('commodity_current_prices').select('*')
-        if (!cur?.length) return
-
-        const updates: any[] = []
-        const history: any[] = []
-
-        for (const row of cur) {
-          const meta = COMMODITIES.find(c => c.id === row.commodity_id)
-          const base = meta?.basePrice ?? Number(row.price) ?? 100
-          const old = Number(row.price) || base
-
-          // Мягкое блуждание + возврат к базовой цене (чтобы не улетало)
-          const drift = ((base - old) / base) * 0.15
-          const noise = (Math.random() * 2 - 1) * 0.035
-          let next = old * (1 + drift + noise)
-          next = Math.max(base * 0.25, Math.min(base * 4, next))
-          next = Math.round(next * 1000) / 1000
-
-          const pct = Math.round(((next - old) / old) * 10000) / 100
-          updates.push({
-            commodity_id: row.commodity_id,
-            price: next,
-            change_24h: pct,
-            high_24h: Math.max(Number(row.high_24h) || old, next),
-            low_24h: Math.min(Number(row.low_24h) || old, next),
-            updated_at: new Date().toISOString(),
-          })
-          history.push({ commodity_id: row.commodity_id, price: next, change_percent: pct })
-        }
-
-        await supabase.from('commodity_current_prices').upsert(updates, { onConflict: 'commodity_id' })
-        await supabase.from('commodity_prices').insert(history)
-
-        // Чистим старую историю, чтобы база не росла бесконечно
-        const { count } = await supabase
-          .from('commodity_prices').select('*', { count: 'exact', head: true })
-        if (count && count > 3000) {
-          const { data: oldRows } = await supabase
-            .from('commodity_prices')
-            .select('id')
-            .order('created_at', { ascending: true })
-            .limit(count - 2000)
-          if (oldRows?.length) {
-            await supabase.from('commodity_prices').delete().in('id', oldRows.map(r => r.id))
+        // A-20: Движение цен сырья, акций и валют + очистка истории выполняется на сервере,
+        // чтобы клиент не имел прямого доступа на запись в таблицы цен.
+        const { error } = await supabase.rpc('run_market_ticks')
+        if (error) {
+          if (/function|schema cache/i.test(error.message)) {
+            console.error('⚠ Запустите supabase-p0-complete.sql — иначе рыночные цены не двигаются.')
+          } else {
+            console.error('run_market_ticks error:', error)
           }
         }
       } catch (e) {
@@ -99,8 +48,10 @@ export default function MarketEngine() {
       }
     }
 
+    // D-09: run_market_ticks идемпотентен (сервер сам решает, прошёл ли период по try_lock),
+    // но опрашивать его каждые 12 с с каждого клиента незачем — раз в минуту (тики 25/25/55 с).
     const first = setTimeout(tick, 6000)
-    const iv = setInterval(tick, 12_000)
+    const iv = setInterval(tick, 60_000)
 
     return () => { stopped = true; clearTimeout(first); clearInterval(iv) }
   }, [])

@@ -22,6 +22,9 @@ interface Props {
   onCancelTankFire: () => void
   rocketMode: boolean
   onCancelRocket: () => void
+  // E-10: ссылка «⚙ Админ» показывается только при подтверждённых правах
+  // (родитель проверяет is_admin() и передаёт сюда результат). По умолчанию — скрыта.
+  isAdmin?: boolean
 }
 
 export function MapHeader({
@@ -30,6 +33,7 @@ export function MapHeader({
   deleteMode, onToggleDelete, expandMode, onCancelExpand,
   tankMoveMode, onCancelTankMove, tankFireMode, onCancelTankFire,
   rocketMode, onCancelRocket,
+  isAdmin = false,
 }: Props) {
   return (
     <header className="border-b border-zinc-800 bg-[#12161c] px-4 py-2 sticky top-0 z-50">
@@ -38,7 +42,9 @@ export function MapHeader({
           <h1 className="text-yellow-500 font-black text-xl italic">🗺️ КАРТА</h1>
           <Link href="/market" className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-zinc-700 text-zinc-500 hover:text-yellow-500 hover:border-yellow-500 transition-all">← Биржа</Link>
           <Link href="/trade" className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-amber-700/50 text-amber-500 hover:text-amber-400 hover:border-amber-500 transition-all">🔄 Рынок ресурсов</Link>
-          <Link href="/admin" className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-zinc-700 text-zinc-500 hover:text-red-400 hover:border-red-400 transition-all">⚙ Админ</Link>
+          {isAdmin && (
+            <Link href="/admin" className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-zinc-700 text-zinc-500 hover:text-red-400 hover:border-red-400 transition-all">⚙ Админ</Link>
+          )}
         </div>
         <div className="flex items-center gap-2 flex-wrap">
           {/* Мой аккаунт — всегда виден на карте */}
@@ -50,7 +56,7 @@ export function MapHeader({
                 <p className="text-[11px] font-black text-white">{myGP.name}</p>
                 <p className="text-[9px] text-zinc-500">
                   {players.filter(p => p.id === myGP.id).length > 0
-                    ? `${players.findIndex(p => p.id === myGP.id) + 1}-е место`
+                    ? `${[...players].sort((a, b) => Number((b as unknown as { money?: number }).money ?? 0) - Number((a as unknown as { money?: number }).money ?? 0)).findIndex(p => p.id === myGP.id) + 1}-е место`
                     : 'игрок'}
                 </p>
               </div>
@@ -79,6 +85,8 @@ export function MapHeader({
               <span>🪖<span className="text-orange-300">{myResources.soldiers.toFixed(1)}</span></span>
               <span className="text-[9px] text-zinc-600 mx-0.5">|</span>
               <span>🚀<span className="text-red-300">{myResources.rockets.toFixed(2)}</span></span>
+              <span className="text-[9px] text-zinc-600 mx-0.5">|</span>
+              <span>🔴<span className="text-red-400">{Math.floor((myResources as unknown as { katyushas?: number }).katyushas ?? 0)}</span></span>
               <span className="text-[9px] text-zinc-600 mx-0.5">|</span>
               <span>👶<span className="text-pink-300">{myResources.population.toFixed(1)}</span></span>
               <span className="ml-2 text-xs font-mono bg-zinc-800 px-2 py-0.5 rounded-full text-yellow-400">

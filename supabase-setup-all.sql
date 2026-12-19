@@ -1,3 +1,17 @@
+-- ⛔ B-02: ЗАЩИТА ОТ ПОВТОРНОГО ЗАПУСКА УСТАРЕВШЕГО СКРИПТА
+-- Этот файл переопределяет функции/политики более поздних миграций и после
+-- supabase-b-complete.sql ОТКАТИЛ БЫ защиту БД. Поэтому он отказывается запускаться.
+-- Актуальный порядок установки — в файле SQL-ПОРЯДОК.md.
+do $guard$
+begin
+  if to_regclass('public.nexus_migrations') is not null then
+    if exists (select 1 from public.nexus_migrations where name = 'b-complete') then
+      raise exception 'ФАЙЛ УСТАРЕЛ: база уже обновлена до supabase-b-complete.sql. Повторный запуск откатил бы защиту. См. SQL-ПОРЯДОК.md'
+        using errcode = 'P0001';
+    end if;
+  end if;
+end
+$guard$;
 -- ============================================================
 --  ПОЛНОЕ ОБНОВЛЕНИЕ БАЗЫ — ЗАПУСТИТЬ ОДИН РАЗ
 --
@@ -36,31 +50,28 @@ alter table public.buildings
 --  Второй игрок не сможет занять уже занятый гекс.
 -- ════════════════════════════════════════════════════════════
 
--- Сначала убираем возможные дубликаты (оставляем по одной строке на гекс)
+-- B-03: гекс уникален ВНУТРИ КОМНАТЫ, а не глобально. Раньше скрипт удалял
+-- «дубли» (x,y) по всем комнатам сразу — то есть карты всех комнат, кроме одной.
+alter table public.territories   add column if not exists session_id uuid;
+alter table public.map_terrain   add column if not exists session_id uuid;
+alter table public.hex_resources add column if not exists session_id uuid;
+
+-- Дубликаты ищем только внутри одной комнаты (partition по session_id)
 delete from public.territories
 where ctid in (
   select ctid from (
     select ctid, row_number() over (
-      partition by x, y order by created_at asc nulls last, id asc
+      partition by session_id, x, y order by created_at asc nulls last, id asc
     ) as rn
     from public.territories
   ) ranked
   where rn > 1
 );
 
-do $$
-begin
-  if not exists (
-    select 1 from pg_constraint
-    where conname = 'territories_hex_unique'
-      and conrelid = 'public.territories'::regclass
-  ) then
-    alter table public.territories add constraint territories_hex_unique unique (x, y);
-    raise notice '✅ Уникальность гекса включена';
-  else
-    raise notice '• Уникальность гекса уже есть';
-  end if;
-end $$;
+create unique index if not exists territories_session_hex_unique
+  on public.territories (session_id, x, y) where session_id is not null;
+create unique index if not exists territories_legacy_xy_unique
+  on public.territories (x, y) where session_id is null;
 
 
 -- ════════════════════════════════════════════════════════════
@@ -178,11 +189,12 @@ $$;
 -- одновременно зашли на пустую карту, каждый сгенерировал свой
 -- набор ресурсов. На одном гексе должен остаться ОДИН ресурс.
 
+-- B-03: только внутри одной комнаты (раньше — по всем комнатам, и карты чужих комнат стирались)
 delete from public.hex_resources
 where ctid in (
   select ctid from (
     select ctid,
-           row_number() over (partition by x, y order by id asc) as rn
+           row_number() over (partition by session_id, x, y order by id asc) as rn
     from public.hex_resources
   ) ranked
   where rn > 1
@@ -192,14 +204,20 @@ delete from public.map_terrain
 where ctid in (
   select ctid from (
     select ctid,
-           row_number() over (partition by x, y order by id asc) as rn
+           row_number() over (partition by session_id, x, y order by id asc) as rn
     from public.map_terrain
   ) ranked
   where rn > 1
 );
 
-create unique index if not exists hex_resources_xy_unique on public.hex_resources (x, y);
-create unique index if not exists map_terrain_xy_unique  on public.map_terrain (x, y);
+create unique index if not exists hex_resources_session_xy_unique
+  on public.hex_resources (session_id, x, y) where session_id is not null;
+create unique index if not exists hex_resources_legacy_xy_unique
+  on public.hex_resources (x, y) where session_id is null;
+create unique index if not exists map_terrain_session_xy_unique
+  on public.map_terrain (session_id, x, y) where session_id is not null;
+create unique index if not exists map_terrain_legacy_xy_unique
+  on public.map_terrain (x, y) where session_id is null;
 
 
 -- ════════════════════════════════════════════════════════════
@@ -236,8 +254,8 @@ where table_schema='public' and table_name='buildings'
 order by column_name;
 
 -- Дубликаты гексов (должно быть пусто)
-select x, y, count(*) as "дубликатов"
-from public.territories group by x, y having count(*) > 1;
+select session_id, x, y, count(*) as "дубликатов"
+from public.territories group by session_id, x, y having count(*) > 1;
 
 -- ============================================================
 --  ГОТОВО! После этого перезапустите игру (npm run dev).

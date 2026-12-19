@@ -2,13 +2,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { GOVERNMENT_TYPES, PRESET_COLORS } from '../map/constants'
-import { ensureAuth, claimPlayer } from '@/lib/auth'
+import { ensureAuth } from '@/lib/auth'
 import { supabase as sb } from '@/lib/supabase'
-
-function genCode() {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-  return Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('')
-}
+import { confirmDialog } from '../components/Notifications'
 
 function NameColorForm({ playerName, setPlayerName, playerColor, setPlayerColor }: {
   playerName: string
@@ -108,8 +104,17 @@ function describeDbError(err: any): string {
     return 'таблица не найдена — в базе не созданы таблицы (нужен SQL-скрипт со схемой)'
   if (code === '42501' || msg.includes('row-level security') || msg.includes('policy'))
     return 'запрещено правилами доступа (RLS) — нужна политика для этой таблицы'
-  if (code === 'PGRST301' || msg.includes('JWT'))
-    return 'неверный ключ доступа в .env.local'
+  // E-12. Раньше ЛЮБОЕ упоминание JWT сводилось к «неверный ключ .env.local»,
+  // и истёкшая сессия выглядела как крash конфигурации: игрок правил .env.local,
+  // хотя ему достаточно было перезайти. Разделяем два разных случая:
+  //   • JWT expired / invalid JWT / session not found — сессия кончилась;
+  //   • invalid API key / PGRST301 (bad jwt) — ключ проекта действительно не тот.
+  if (/jwt expired|token.*expired|expired jwt|session.*(not found|missing)/i.test(msg))
+    return 'сессия истекла — перезайдите (обновите страницу: Ctrl+F5)'
+  if (msg.includes('invalid api key') || msg.includes('Invalid API key') || code === 'PGRST301')
+    return 'неверный ключ .env.local (NEXT_PUBLIC_SUPABASE_ANON_KEY)'
+  if (msg.includes('JWT') || msg.includes('jwt'))
+    return 'проблема с токеном входа — перезайдите в игру (обновите страницу)'
   if (code === '23505' || msg.includes('duplicate key'))
     return 'такая запись уже существует'
   if (code === '23503' || msg.includes('foreign key'))
@@ -120,32 +125,64 @@ function describeDbError(err: any): string {
   return `${msg}${code ? ` (код ${code})` : ''}`
 }
 
+// E-07: опрос лобби. Статус игры и список игроков раньше читались
+// каждую секунду с select('*') — это лишние данные и нагрузка на базу.
+// Теперь раз в 5 секунд и только нужные колонки.
+const ROOM_STATUS_POLL_MS = 5000
+const ROOM_PLAYERS_POLL_MS = 5000
+
+// Колонки комнаты для списка «Открытые комнаты» (select('*') не нужен)
+const SESSION_LIST_COLS = 'id, code, status, created_at'
+// Колонки игрока для списка в комнате (без ресурсов/армии — они здесь не показываются)
+const ROOM_PLAYER_COLS = 'id, name, color, government_type'
+
 export default function LobbyPage() {
   const router = useRouter()
   const [screen, setScreen] = useState<'home' | 'create' | 'join' | 'room' | 'browse'>('home')
   // Список открытых комнат — чтобы можно было присоединиться без кода
   const [rooms, setRooms] = useState<any[]>([])
   const [roomsLoading, setRoomsLoading] = useState(false)
+  // E-07: ошибка загрузки списка комнат — отдельно от игровых ошибок
+  const [roomsError, setRoomsError] = useState('')
+  // E-07: ошибка фонового опроса лобби (не затирает активные игровые ошибки).
+  // При успешном ответе она снимается, чтобы не висеть вечно.
+  const [pollError, setPollError] = useState('')
 
   /** Загружаем открытые комнаты вместе с числом игроков */
   const loadRooms = async () => {
     setRoomsLoading(true)
-    const { data } = await sb.from('game_sessions')
-      .select('*')
+    setRoomsError('')
+    const { data, error: lsErr } = await sb.from('game_sessions')
+      .select(SESSION_LIST_COLS)
       .in('status', ['lobby', 'active'])
       .order('created_at', { ascending: false })
       .limit(30)
 
+    if (lsErr) {
+      // Отдельное состояние roomsError: не затираем им активные игровые ошибки
+      console.error('Ошибка загрузки комнат:', lsErr)
+      setRooms([])
+      setRoomsError('Не удалось загрузить комнаты: ' + describeDbError(lsErr))
+      setRoomsLoading(false)
+      return
+    }
+
     const list = data || []
-    // Считаем игроков в каждой комнате одним запросом
-    let counts: Record<string, number> = {}
+    // Считаем игроков в каждой комнате одним запросом (только id комнаты)
+    const counts: Record<string, number> = {}
     if (list.length) {
-      const { data: pls } = await sb.from('players')
+      const { data: pls, error: plErr } = await sb.from('players')
         .select('game_session_id')
         .in('game_session_id', list.map((s: any) => s.id))
-      ;(pls || []).forEach((p: any) => {
-        counts[p.game_session_id] = (counts[p.game_session_id] || 0) + 1
-      })
+      if (plErr) {
+        // Всё равно показываем комнаты, чтобы в них можно было войти по коду
+        console.error('Ошибка подсчёта игроков в комнатах:', plErr)
+        setRoomsError('Не удалось посчитать игроков в комнатах: ' + describeDbError(plErr))
+      } else {
+        ;(pls || []).forEach((p: any) => {
+          counts[p.game_session_id] = (counts[p.game_session_id] || 0) + 1
+        })
+      }
     }
     setRooms(list.map((s: any) => ({ ...s, playerCount: counts[s.id] || 0 })))
     setRoomsLoading(false)
@@ -168,6 +205,9 @@ export default function LobbyPage() {
   const [returningPlayer, setReturningPlayer] = useState(false)
   // uid аккаунта Supabase Auth — привязывается к создаваемому игроку
   const [authUid, setAuthUid] = useState<string | null>(null)
+  // Сохранённая сессия при временном обрыве связи (A-17: не стираем localStorage!)
+  const [savedIdsOnError, setSavedIdsOnError] = useState<{ sessionId: string; playerId: string } | null>(null)
+  const navigatedRef = useRef(false)
 
   const musicRef = useRef<HTMLAudioElement | null>(null)
   const startSoundRef = useRef<HTMLAudioElement | null>(null)
@@ -197,26 +237,44 @@ export default function LobbyPage() {
   // Входим в аккаунт Supabase Auth (анонимно).
   // Нужно, чтобы сервер знал, кто создаёт игрока: без этого
   // вставка игрока не пройдёт проверку RLS.
-  useEffect(() => {
-    let cancelled = false
-    ensureAuth().then(uid => { if (!cancelled) setAuthUid(uid) })
-    return () => { cancelled = true }
-  }, [])
-
-  // Восстанавливаем сохранённую сессию при возврате в лобби
-  // (например, после перехода админ → сайт). Без этого комната
-  // терялась и игроку приходилось создавать её заново.
   const loadSession = async (sessionId: string, playerId: string) => {
-    const [{ data: s }, { data: p }] = await Promise.all([
+    const [{ data: s, error: sErr }, { data: p, error: pErr }] = await Promise.all([
       sb.from('game_sessions').select('*').eq('id', sessionId).maybeSingle(),
       sb.from('players').select('*').eq('id', playerId).maybeSingle(),
     ])
-    // Комната удалена или игрока выкинули — чистим и остаёмся на главной
+
+    // A-17: При сетевом сбое / ошибке запроса НЕ стираем localStorage, чтобы игрок не потерял государство!
+    if (sErr || pErr) {
+      console.error('Ошибка восстановления сессии:', sErr || pErr)
+      setSavedIdsOnError({ sessionId, playerId })
+      setError('Не удалось связаться с сервером. Ваше государство сохранено — нажмите «Восстановить сессию».')
+      return
+    }
+
+    setSavedIdsOnError(null)
+    setError('')
+
+    // Комната действительно удалена или игрока выкинули — чистим и остаёмся на главной
     if (!s || !p) {
       localStorage.removeItem('gameSessionId')
       localStorage.removeItem('mapPlayerId')
       return
     }
+
+    // A-18: Если партия уже завершена — освобождаем лобби для новой игры
+    if (s.status === 'finished') {
+      localStorage.removeItem('gameSessionId')
+      localStorage.removeItem('mapPlayerId')
+      setError('Предыдущая партия завершена! Вы можете создать новую комнату или войти по коду.')
+      return
+    }
+
+    // Если игра уже активна — сразу возвращаем игрока на карту
+    if (s.status === 'active') {
+      router.push('/map')
+      return
+    }
+
     setSession(s)
     setMyPlayer(p)
     setScreen('room')
@@ -224,27 +282,49 @@ export default function LobbyPage() {
   }
 
   useEffect(() => {
-    const savedSessionId = localStorage.getItem('gameSessionId')
-    const savedPlayerId  = localStorage.getItem('mapPlayerId')
-    if (savedSessionId && savedPlayerId) {
-      loadSession(savedSessionId, savedPlayerId)
-    }
+    let cancelled = false
+    ;(async () => {
+      // Дожидаемся авторизации ПЕРЕД чтением players (иначе RLS вернёт пусто!)
+      const uid = await ensureAuth()
+      if (cancelled) return
+      setAuthUid(uid)
+      const savedSessionId = localStorage.getItem('gameSessionId')
+      const savedPlayerId  = localStorage.getItem('mapPlayerId')
+      if (savedSessionId && savedPlayerId) {
+        await loadSession(savedSessionId, savedPlayerId)
+      }
+    })()
+    return () => { cancelled = true }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const fetchRoomPlayers = async (sessionId?: string) => {
     const id = sessionId || session?.id
     if (!id) return
-    const { data } = await sb.from('players').select('*').eq('game_session_id', id)
+    // E-07: только колонки, которые показываются в списке игроков
+    const { data, error: plErr } = await sb.from('players')
+      .select(ROOM_PLAYER_COLS)
+      .eq('game_session_id', id)
+    if (plErr) {
+      console.error('Ошибка загрузки игроков комнаты:', plErr)
+      setPollError('не удалось обновить список игроков — проверьте интернет')
+      return
+    }
+    setPollError('')
     if (data) setPlayers(data)
   }
 
-  // ⭐️ САМОЕ ВАЖНОЕ - ПРОСТОЙ POLLING КАЖДУЮ СЕКУНДУ
+  // E-07: опрос лобби — статус игры и список игроков раз в 5 секунд,
+  // без select('*'). Ошибки сети показываются отдельной плашкой и НЕ затирают
+  // активные игровые ошибки («Введите имя», «Нужно минимум 2 игрока» и т.п.).
   useEffect(() => {
     if (!session) return
     // Таймер перехода на карту — очищаем его при уходе из комнаты,
     // иначе игрока выбрасывало на /map даже после выхода.
     let navTimer: ReturnType<typeof setTimeout> | null = null
+    // Ушли из комнаты / размонтировались — поздние ответы не должны трогать состояние
+    let cancelled = false
+    let statusInterval: ReturnType<typeof setInterval> | null = null
     
     // Загружаем игроков сразу
     fetchRoomPlayers(session.id)
@@ -252,30 +332,52 @@ export default function LobbyPage() {
     // Интервал для обновления списка игроков
     const playersInterval = setInterval(() => {
       fetchRoomPlayers(session.id)
-    }, 2000)
+    }, ROOM_PLAYERS_POLL_MS)
     
-    // ⭐️ Проверяем статус игры КАЖДУЮ СЕКУНДУ
-    const gameStatusInterval = setInterval(async () => {
-      const { data } = await sb
+    // Проверяем статус игры (первый запрос — сразу, дальше раз в 5 секунд)
+    const checkStatus = async () => {
+      const { data, error: stErr } = await sb
         .from('game_sessions')
         .select('status')
         .eq('id', session.id)
-        .single()
+        .maybeSingle()
+      if (cancelled) return
+      if (stErr) {
+        console.error('Ошибка опроса статуса игры:', stErr)
+        setPollError('не удалось проверить статус игры — проверьте интернет')
+        return
+      }
+      if (!data) return
+      setPollError('')
       
       // Если игра началась - ВСЕ игроки переходят на карту
-      if (data?.status === 'active') {
-        clearInterval(gameStatusInterval)
+      if (data.status === 'active' && !navigatedRef.current) {
+        navigatedRef.current = true
+        if (statusInterval) clearInterval(statusInterval)
         clearInterval(playersInterval)
         
         setStarting(true)
         navTimer = setTimeout(() => {
           router.push('/map')
         }, 1500)
+      } else if (data.status === 'finished') {
+        if (statusInterval) clearInterval(statusInterval)
+        clearInterval(playersInterval)
+        localStorage.removeItem('gameSessionId')
+        localStorage.removeItem('mapPlayerId')
+        setPollError('')
+        setSession(null)
+        setMyPlayer(null)
+        setScreen('home')
+        setError('Партия была завершена администратором.')
       }
-    }, 1000) // ⭐️ Проверяем КАЖДУЮ СЕКУНДУ!
+    }
+    void checkStatus()
+    statusInterval = setInterval(checkStatus, ROOM_STATUS_POLL_MS)
     
     return () => {
-      clearInterval(gameStatusInterval)
+      cancelled = true
+      if (statusInterval) clearInterval(statusInterval)
       clearInterval(playersInterval)
       if (navTimer) clearTimeout(navTimer)
     }
@@ -313,72 +415,37 @@ export default function LobbyPage() {
 
   const createRoom = async () => {
     if (!playerName.trim()) { setError('Введите имя!'); return }
-    // Берём uid НАПРЯМУЮ, а не из состояния: состояние могло ещё не
-    // установиться, и вставка игрока упала бы на проверке RLS.
     const uid = authUid || await ensureAuth()
     if (!uid) { setError('Не удалось войти в аккаунт. Обновите страницу.'); return }
     setLoading(true)
-    
-    const code = genCode()
-    const { data: s, error: sErr } = await sb.from('game_sessions')
-      .insert({ code, status: 'lobby' }).select().single()
-    
-    if (sErr || !s) { 
-      setError('Ошибка создания комнаты: ' + describeDbError(sErr)); 
-      setLoading(false); 
-      return 
+    setError('')
+
+    // A-16: Атомарное создание комнаты + игрока-хоста одной серверной транзакцией
+    const { data: res, error: rpcErr } = await sb.rpc('create_game_room', {
+      p_name: playerName.trim(),
+      p_color: playerColor,
+      p_gov: govType,
+    })
+
+    if (rpcErr || !(res as any)?.ok) {
+      setError(
+        rpcErr
+          ? (/function|schema cache/i.test(rpcErr.message)
+              ? 'База не обновлена: запустите supabase-p0-complete.sql в Supabase SQL Editor.'
+              : 'Ошибка создания комнаты: ' + describeDbError(rpcErr))
+          : 'Не удалось создать комнату'
+      )
+      setLoading(false)
+      return
     }
-    
-    const { data: p, error: pErr } = await sb.from('players').insert({
-      name: playerName.trim(),
-      color: playerColor,
-      government_type: govType,
-      game_session_id: s.id,
-        owner_user_id: uid,
-      is_active: true,
-      money: 15000,
-      bricks_reserve: 800,
-      steel_reserve: 600,
-      energy_reserve: 600,
-      bombs_reserve: 0,
-      details_reserve: 0,
-      tax_reserve: 0,
-      rockets_reserve: 0,
-      tanks_reserve: 0,
-      soldiers_reserve: 0,
-      planes_reserve: 0,
-      katyushas_reserve: 0,
-      soldiers: 0,
-      rockets: 0,
-      tanks: 0,
-      planes: 0,
-      katyushas: 0,
-      population: 10,
-      stability: 100,
-      gdp: 0,
-      total_resources: 0,
-      ready_resources: 0,
-      army_size: 0,
-      unread_notifications: 0,
-      stored_bricks: 0,
-      stored_bombs: 0,
-      stored_money: 0,
-      avatar: '🏛️',
-      is_admin: false,
-    }).select().single()
-    
-    if (pErr || !p) { 
-      setError('Ошибка создания игрока: ' + describeDbError(pErr)); 
-      setLoading(false); 
-      return 
-    }
-    
-    await sb.from('game_sessions').update({ host_id: p.id }).eq('id', s.id)
+
+    const s = (res as any).session
+    const p = (res as any).player
     
     localStorage.setItem('gameSessionId', s.id)
     localStorage.setItem('mapPlayerId', p.id)
     
-    setSession({ ...s, host_id: p.id })
+    setSession(s)
     setMyPlayer(p)
     setScreen('room')
     setLoading(false)
@@ -407,79 +474,49 @@ const joinRoom = async () => {
   setLoading(true)
   setError('')
 
-  const { data: s, error: sErr } = await sb
-    .from('game_sessions')
-    .select('*')
-    .eq('code', normalizedCode)
-    .maybeSingle()
+  // A-16: «Найти или создать» — если у аккаунта уже есть государство в этой комнате,
+  // сервер вернёт его без создания дубля!
+  const { data: res, error: rpcErr } = await sb.rpc('join_game_room', {
+    p_code: normalizedCode,
+    p_name: playerName.trim(),
+    p_color: playerColor,
+    p_gov: govType,
+  })
 
-  if (sErr) {
-    console.error('[JOIN ROOM] Ошибка поиска:', sErr)
-
+  if (rpcErr) {
     setError(
-      `Ошибка поиска комнаты: ${sErr.message} (${sErr.code || 'без кода'})`
+      /function|schema cache/i.test(rpcErr.message)
+        ? 'База не обновлена: запустите supabase-p0-complete.sql в Supabase SQL Editor.'
+        : 'Ошибка входа: ' + describeDbError(rpcErr)
     )
-
     setLoading(false)
     return
   }
 
-  if (!s) {
-    setError('Комната с таким кодом не найдена. Проверьте код.')
+  if (!(res as any)?.ok) {
+    const reason = (res as any)?.reason
+    setError(
+      reason === 'not_found' ? 'Комната с таким кодом не найдена. Проверьте код.' :
+      reason === 'finished'  ? 'Эта партия уже завершена.' :
+      reason === 'room_full' ? 'Комната заполнена (максимум 4 игрока).' :
+      'Не удалось войти в комнату.'
+    )
     setLoading(false)
     return
   }
 
-  // Дальше оставь существующий код joinRoom,
-  // начиная с запроса игроков этой комнаты.
-    
-    const { data: p, error: pErr } = await sb.from('players').insert({
-      name: playerName.trim(),
-      color: playerColor,
-      government_type: govType,
-      game_session_id: s.id,
-      owner_user_id: uid,
-      is_active: true,
-      money: 15000,
-      bricks_reserve: 800,
-      steel_reserve: 600,
-      energy_reserve: 600,
-      bombs_reserve: 0,
-      details_reserve: 0,
-      tax_reserve: 0,
-      rockets_reserve: 0,
-      tanks_reserve: 0,
-      soldiers_reserve: 0,
-      planes_reserve: 0,
-      katyushas_reserve: 0,
-      soldiers: 0,
-      rockets: 0,
-      tanks: 0,
-      planes: 0,
-      katyushas: 0,
-      population: 10,
-      stability: 100,
-      gdp: 0,
-      total_resources: 0,
-      ready_resources: 0,
-      army_size: 0,
-      unread_notifications: 0,
-      stored_bricks: 0,
-      stored_bombs: 0,
-      stored_money: 0,
-      avatar: '🏛️',
-      is_admin: false,
-    }).select().single()
-    
-    if (pErr || !p) { 
-      setError('Ошибка входа: ' + describeDbError(pErr)); 
-      setLoading(false); 
-      return 
-    }
+    const s = (res as any).session
+    const p = (res as any).player
     
     localStorage.setItem('gameSessionId', s.id)
     localStorage.setItem('mapPlayerId', p.id)
     
+    if (s.status === 'active') {
+      setLoading(false)
+      router.push('/map')
+      return
+    }
+
     setSession(s)
     setMyPlayer(p)
     setScreen('room')
@@ -493,13 +530,24 @@ const joinRoom = async () => {
       return 
     }
     
+    const { data: stRes, error: stErr } = await sb.rpc('start_game_session', {
+      p_session_id: session.id,
+    })
+    if (stErr || !(stRes as any)?.ok) {
+      setError(
+        stErr
+          ? (/function|schema cache/i.test(stErr.message)
+              ? 'База не обновлена: запустите supabase-p0-complete.sql.'
+              : 'Не удалось запустить игру: ' + describeDbError(stErr))
+          : (stRes as any)?.reason === 'need_players'
+            ? 'Нужно минимум 2 игрока!'
+            : 'Только хост может начать игру'
+      )
+      return
+    }
+
+    navigatedRef.current = true
     setStarting(true)
-    
-    const now = new Date()
-    await sb.from('game_sessions').update({
-      status: 'active', 
-      started_at: now.toISOString(),
-    }).eq('id', session.id)
     
     musicRef.current?.pause()
     startSoundRef.current?.play().catch(() => {})
@@ -508,15 +556,54 @@ const joinRoom = async () => {
     setTimeout(() => router.push('/map'), 1500)
   }
 
+  // E-05: выход из комнаты — атомарная серверная операция leave_game_room
+  // (supabase-e-complete.sql). Раньше клиент делал прямой delete из players:
+  // не проверялся результат, из идущей партии можно было «выйти» и сломать её,
+  // а ушедший хост оставлял комнату без хоста — начать игру было некому.
+  const [leaving, setLeaving] = useState(false)
   const leaveRoom = async () => {
-    if (!myPlayer) return
-    await sb.from('players').delete().eq('id', myPlayer.id)
-    localStorage.removeItem('gameSessionId')
-    localStorage.removeItem('mapPlayerId')
-    setSession(null)
-    setMyPlayer(null)
-    setPlayers([])
-    setScreen('home')
+    if (!myPlayer || leaving) return
+    const ok = await confirmDialog({
+      title: 'Выйти из комнаты',
+      message: 'Выйти из комнаты? Ваше государство в лобби будет удалено.',
+      confirmText: 'Выйти',
+      danger: true,
+    })
+    if (!ok) return
+    setLeaving(true)
+    try {
+      const { data, error } = await sb.rpc('leave_game_room', { p_player_id: myPlayer.id })
+      if (error) {
+        // До применения supabase-e-complete.sql функции нет — объясняем это, а не «ошибка»
+        setError(
+          /function|schema cache/i.test(error.message)
+            ? 'База не обновлена: запустите supabase-e-complete.sql в Supabase SQL Editor.'
+            : 'Не удалось выйти: ' + describeDbError(error)
+        )
+        return
+      }
+      if (!(data as any)?.ok) {
+        const reason = (data as any)?.reason
+        setError(
+          reason === 'game_in_progress' ? 'Партия уже идёт — выйти из комнаты нельзя (можно только завершить её).' :
+          reason === 'not_owner'        ? 'Это государство не принадлежит вашему аккаунту.' :
+          'Не удалось выйти из комнаты.'
+        )
+        return
+      }
+      setError('')
+      setPollError('')
+      localStorage.removeItem('gameSessionId')
+      localStorage.removeItem('mapPlayerId')
+      setSession(null)
+      setMyPlayer(null)
+      setPlayers([])
+      setScreen('home')
+    } catch (e: any) {
+      setError('Не удалось выйти: ' + describeDbError(e))
+    } finally {
+      setLeaving(false)
+    }
   }
 
   const copyCode = () => {
@@ -597,6 +684,19 @@ const joinRoom = async () => {
             </div>
 
             <div className="space-y-3">
+              {error && (
+                <div className="bg-amber-900/30 border border-amber-600/40 p-3.5 rounded-2xl text-amber-200 text-xs text-left">
+                  ⚠️ {error}
+                </div>
+              )}
+              {savedIdsOnError && (
+                <button
+                  onClick={() => loadSession(savedIdsOnError.sessionId, savedIdsOnError.playerId)}
+                  className="w-full py-4 rounded-2xl font-black text-base text-white bg-emerald-600 hover:bg-emerald-500 transition-all shadow-lg"
+                >
+                  🔄 Восстановить моё государство
+                </button>
+              )}
               <button onClick={() => setScreen('create')}
                 className="w-full py-5 rounded-2xl font-black text-xl text-black bg-gradient-to-r from-yellow-500 to-yellow-600 hover:from-yellow-400 hover:to-yellow-500 transition-all hover:scale-[1.02] active:scale-[0.99] shadow-lg shadow-yellow-500/20">
                 🏰 Создать комнату
@@ -623,6 +723,13 @@ const joinRoom = async () => {
                 {roomsLoading ? '⏳' : '🔄 Обновить'}
               </button>
             </div>
+
+            {roomsError && (
+              <div className="bg-red-900/30 border border-red-700/40 rounded-xl p-3 mb-4 text-red-300 text-xs">
+                ⚠️ {roomsError}
+                <button onClick={loadRooms} className="ml-2 underline hover:text-white">Повторить</button>
+              </div>
+            )}
 
             {roomsLoading && rooms.length === 0 ? (
               <div className="space-y-2">
@@ -778,6 +885,11 @@ const joinRoom = async () => {
             </div>
 
             {error && <div className="bg-red-900/30 p-3 rounded-xl text-red-400 text-center text-sm">⚠️ {error}</div>}
+            {pollError && (
+              <div className="bg-amber-900/30 border border-amber-600/40 p-2.5 rounded-xl text-amber-200 text-center text-[11px]">
+                ⚠️ {pollError}
+              </div>
+            )}
 
             {/* Кнопки */}
             <div className="flex gap-3">
@@ -791,9 +903,9 @@ const joinRoom = async () => {
                   ⏳ Ожидание хоста...
                 </div>
               )}
-              <button onClick={leaveRoom}
-                className="bg-red-900/20 hover:bg-red-800/40 border border-red-700/30 px-6 rounded-2xl font-black text-red-400 transition-all">
-                Выйти
+              <button onClick={leaveRoom} disabled={leaving}
+                className="bg-red-900/20 hover:bg-red-800/40 border border-red-700/30 px-6 rounded-2xl font-black text-red-400 transition-all disabled:opacity-40 disabled:cursor-not-allowed">
+                {leaving ? '⏳ Выходим…' : 'Выйти'}
               </button>
             </div>
           </div>

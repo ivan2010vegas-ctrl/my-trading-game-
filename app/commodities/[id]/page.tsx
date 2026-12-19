@@ -1,15 +1,14 @@
 'use client'
 // Страница одного товара: график с РЕАЛЬНОЙ историей цен, торговля.
 import { useEffect, useState, useRef, useCallback } from 'react'
-import { createClient } from '@supabase/supabase-js'
 import Link from 'next/link'
 import { useParams } from 'next/navigation'
 import { toast } from '../../components/Notifications'
 import { COMMODITIES, formatPrice } from '@/lib/commodities'
-import { loadWallet, changeBalance } from '@/lib/wallet'
-import { loadPayCurrencies, usdToCurrency, payWith, type CurrencyOption } from '@/lib/pay'
-
-const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!)
+import { loadWallet } from '@/lib/wallet'
+import { loadPayCurrencies, usdToCurrency, type CurrencyOption } from '@/lib/pay'
+// E-01: единый клиент Supabase (см. lib/supabase.ts)
+import { supabase as sb } from '@/lib/supabase'
 
 interface Candle { time: string; open: number; high: number; low: number; close: number }
 
@@ -152,11 +151,15 @@ export default function CommodityDetailPage() {
   /** Загружаем РЕАЛЬНУЮ историю цен из базы и строим свечи */
   const loadHistory = useCallback(async () => {
     if (!c) return
-    const { data: rows } = await sb.from('commodity_prices')
+    // D-09: берём ПОСЛЕДНИЕ 200 точек (новые → старые), потом разворачиваем в хронологический порядок.
+    // Раньше стоял order('created_at', ascending: true) — при >200 точках график навсегда замирал
+    // на самых старых данных и не видел свежих сделок и тиков.
+    const { data: newestRows } = await sb.from('commodity_prices')
       .select('price, created_at')
       .eq('commodity_id', c.id)
-      .order('created_at', { ascending: true })
+      .order('created_at', { ascending: false })
       .limit(200)
+    const rows = newestRows ? [...newestRows].reverse() : []
 
     setHistoryCount(rows?.length || 0)
 
@@ -237,43 +240,41 @@ export default function CommodityDetailPage() {
     const price = curPrice || c.basePrice
     const total = Math.round(price * qty * 100) / 100
     if (isNaN(qty) || qty <= 0) return
+    if (!tradeMode) return
     setLoading(true)
     try {
+      const cur = payCurrencies.find(p => p.code === payWith_) || payCurrencies[0]
       if (tradeMode === 'buy') {
-        // Оплата выбранной валютой (USD или своя валюта по курсу)
-        const cur = payCurrencies.find(p => p.code === payWith_) || payCurrencies[0]
         if (!cur) { setLoading(false); return toast.error('Не найдена валюта для оплаты') }
         if (cur.code === 'USD' && player.balance < total) {
           setLoading(false); return toast.error(`Нужно $${total.toFixed(2)}, у вас $${player.balance.toFixed(2)}`)
         }
-        const pay = await payWith(total, cur)
-        if (!pay.ok) { setLoading(false); return toast.error(pay.error || 'Не удалось оплатить') }
-        if (myHolding) {
-          const nQ = myHolding.quantity + qty
-          const nA = Math.round(((myHolding.avg_buy_price * myHolding.quantity) + total) / nQ * 100) / 100
-          await sb.from('commodity_holdings').update({ quantity: nQ, avg_buy_price: nA, updated_at: new Date().toISOString() }).eq('id', myHolding.id)
-        } else {
-          await sb.from('commodity_holdings').insert([{ user_id: player.id, commodity_id: c.id, quantity: qty, avg_buy_price: price }])
-        }
-        const imp = Math.min(0.05, qty / 10000 * 0.02)
-        const newP = Math.round(price * (1 + imp) * 1000) / 1000
-        await sb.from('commodity_current_prices').update({ price: newP, updated_at: new Date().toISOString() }).eq('commodity_id', c.id)
-        // Пишем в историю — из неё строятся графики
-        await sb.from('commodity_prices').insert([{ commodity_id: c.id, price: newP, change_percent: Math.round(imp * 10000) / 100 }])
-        await sb.from('commodity_transactions').insert([{ user_id: player.id, commodity_id: c.id, transaction_type: 'buy', quantity: qty, price_per_unit: price, total_amount: total, price_impact: Math.round(imp * 10000) / 100 }])
       } else {
         if (!myHolding || myHolding.quantity < qty) { setLoading(false); return toast.error('Недостаточно товара!') }
-        const nb = await changeBalance(total)
-        if (nb === null) { setLoading(false); return toast.error('Не удалось начислить деньги') }
-        const nQ = Math.round((myHolding.quantity - qty) * 1000) / 1000
-        if (nQ <= 0) await sb.from('commodity_holdings').delete().eq('id', myHolding.id)
-        else await sb.from('commodity_holdings').update({ quantity: nQ, updated_at: new Date().toISOString() }).eq('id', myHolding.id)
-        const imp = Math.min(0.05, qty / 10000 * 0.02)
-        const newP = Math.max(price * 0.01, Math.round(price * (1 - imp) * 1000) / 1000)
-        await sb.from('commodity_current_prices').update({ price: newP, updated_at: new Date().toISOString() }).eq('commodity_id', c.id)
-        await sb.from('commodity_prices').insert([{ commodity_id: c.id, price: newP, change_percent: -Math.round(imp * 10000) / 100 }])
-        await sb.from('commodity_transactions').insert([{ user_id: player.id, commodity_id: c.id, transaction_type: 'sell', quantity: qty, price_per_unit: price, total_amount: total, price_impact: -Math.round(imp * 10000) / 100 }])
       }
+
+      // A-20: Покупка и продажа сырья выполняется атомарно на сервере (с комиссией против арбитража)
+      const { data: res, error } = await sb.rpc('commodity_trade', {
+        p_commodity_id: c.id,
+        p_side: tradeMode,
+        p_qty: qty,
+        p_pay_currency: cur?.code || 'USD',
+        p_actor_id: player.id,
+      })
+      if (error) {
+        setLoading(false)
+        return toast.error(/function|schema cache/i.test(error.message) ? 'Запустите supabase-p0-complete.sql' : 'Ошибка сделки: ' + error.message)
+      }
+      if (!(res as any)?.ok) {
+        setLoading(false)
+        const r = (res as any)?.reason
+        return toast.error(
+          r === 'no_funds' || r === 'no_currency_funds' ? 'Недостаточно средств (с учётом комиссии биржи 2%)!' :
+          r === 'not_enough_commodity'                  ? 'Недостаточно товара в портфеле!' :
+          'Сделка отклонена сервером'
+        )
+      }
+      toast.success(tradeMode === 'buy' ? `Куплено ${qty} ${c.unit} ${c.name}` : `Продано ${qty} ${c.unit} ${c.name} (+$${(res as any)?.total ?? 0})`)
       setTradeMode(null); setTradeQty('')
       await fetchPlayer(); await loadHistory()
     } catch (err) { toast.error('Ошибка: ' + err) }
@@ -331,7 +332,10 @@ export default function CommodityDetailPage() {
         {/* График */}
         <div className="bg-[#12161c] border border-zinc-800 rounded-2xl mb-5">
           <div className="p-4 border-b border-zinc-800 flex justify-between items-center flex-wrap gap-2">
-            <h3 className="text-[10px] font-black text-zinc-500 uppercase tracking-widest">График цены</h3>
+            <div>
+              <h3 className="text-[10px] font-black text-zinc-500 uppercase tracking-widest">График цены</h3>
+              <p className="text-[10px] text-zinc-600 mt-1">Последние {historyCount} точек истории (свечи по минутам)</p>
+            </div>
             <div className="flex gap-1">
               {([['candle', '🕯️ Свечи'], ['line', '📈 Линия']] as const).map(([t, l]) => (
                 <button key={t} onClick={() => setChartType(t)}

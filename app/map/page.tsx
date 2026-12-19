@@ -1,10 +1,11 @@
 'use client'
 import { useEffect, useRef, useState } from 'react'
-import { createClient } from '@supabase/supabase-js'
+import { supabase as sb } from '@/lib/supabase'
 import Link from 'next/link'
 import FloatingChat from '../components/FloatingChat'
 import EventLog from '../components/EventLog'
 import { notify, toast, confirmDialog } from '../components/Notifications'
+import { ensureAuth } from '@/lib/auth'
 import { TankIcon } from './components/TankIcon'
 import { CityBuildings } from './components/CityBuildings'
 import { CityRoads } from './components/CityRoads'
@@ -24,8 +25,6 @@ import { ResourceModal } from './components/ResourceModal'
 import { CapturePanel } from './components/CapturePanel'
 import { CreateModal } from './components/CreateModal'
 import { MicroHexGrid, MicroHexDefs } from './components/MicroHexGrid'
-
-const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!)
 
 // ── Правила захвата и расширения ──
 const CAPTURE_MIN_SOLDIERS = 3      // минимум солдат для захвата чужой территории
@@ -75,7 +74,7 @@ const sfx = {
 
 
 // ── Тексты ошибок серверных операций ──
-const DB_NOT_UPDATED = '⚠ База данных не обновлена: выполните supabase-sync-contract.sql в Supabase (SQL Editor).'
+const DB_NOT_UPDATED = '⚠ База данных не обновлена: выполните supabase-p0-complete.sql в Supabase (SQL Editor).'
 
 /** Превращает сырую ошибку RPC в понятный игроку текст. */
 function rpcErrorText(prefix: string, message: string): string {
@@ -88,6 +87,7 @@ function rpcErrorText(prefix: string, message: string): string {
 /** Причина отказа claim_territory (основание / расширение). */
 function claimFailText(reason: string | undefined, what: string): string {
   switch (reason) {
+    case 'game_finished':   return '🏁 Партия уже завершена.'
     case 'occupied':        return '❌ Этот гекс уже занят — выберите другой.'
     case 'too_far':         return '❌ Слишком далеко от ваших земель (нужно в радиусе 2).'
     case 'no_settlement':   return '❌ Сначала основайте государство.'
@@ -101,6 +101,7 @@ function claimFailText(reason: string | undefined, what: string): string {
 /** Причина отказа build_structures. */
 function buildFailText(res: any): string {
   switch (res?.reason) {
+    case 'game_finished': return '🏁 Партия уже завершена.'
     case 'limit':     return `❌ На гексе уже ${res?.have} из 6 зданий.`
     case 'not_owner': return '❌ Строить можно только на своей территории.'
     case 'no_resources': {
@@ -173,6 +174,10 @@ export default function MapPage() {
   const [buildingInFlight, setBuildingInFlight] = useState<string | null>(null)
   // true, если у комнаты нет карты (раньше из-за этого клиент уходил в бесконечный цикл запросов)
   const [terrainMissing, setTerrainMissing] = useState(false)
+  // Состояние текущей игровой сессии (для обработки завершения игры — A-18)
+  const [gameSession, setGameSession]   = useState<any>(null)
+  const [dismissedFinishModal, setDismissedFinishModal] = useState(false)
+  const [realAdmin, setRealAdmin]       = useState(false)
 
   // Состояния для истории событий
   const [events, setEvents]             = useState<any[]>([])
@@ -260,41 +265,30 @@ export default function MapPage() {
       return
     }
 
-    // Стоимость апгрейда = половина стоимости постройки (округлённо)
-    const upgradeCost = {
-      bricks: Math.ceil(bt.costBricks / 2),
-      steel: Math.ceil(bt.costSteel / 2),
-      energy: Math.ceil(bt.costEnergy / 2),
-      money: Math.ceil(bt.costMoney / 2)
-    }
-
-    const cp = players.find(p => p.id === myGP.id) || myGP
-    if ((cp.bricks_reserve || 0) < upgradeCost.bricks ||
-        (cp.steel_reserve || 0) < upgradeCost.steel ||
-        (cp.energy_reserve || 0) < upgradeCost.energy ||
-        (cp.money || 0) < upgradeCost.money) {
+    // A-12: Улучшение выполняется одной серверной RPC с проверкой владельца, цены и лимита 3
+    const { data: upRes, error: upErr } = await sb.rpc('upgrade_building', {
+      p_building_id: building.id,
+      p_player_id: myPlayerId(),
+    })
+    if (upErr) {
       sfx.error()
-      toast.error('Недостаточно ресурсов для улучшения!')
+      notify(rpcErrorText('Ошибка улучшения', upErr.message))
+      return
+    }
+    if (!(upRes as any)?.ok) {
+      sfx.error()
+      const reason = (upRes as any)?.reason
+      if (reason === 'max_level') toast.warning('Максимальный уровень здания — 3')
+      else if (reason === 'game_finished') toast.warning('Партия уже завершена')
+      else if (reason === 'no_resources') toast.error('Недостаточно ресурсов для улучшения!')
+      else toast.error('Не удалось улучшить здание')
       return
     }
 
-    // Списываем ресурсы АТОМАРНО (прямая запись теперь запрещена базой)
-    const { data: paidUp } = await sb.rpc('spend_my_resources', {
-      d_money: upgradeCost.money,
-      d_bricks: upgradeCost.bricks,
-      d_steel: upgradeCost.steel,
-      d_energy: upgradeCost.energy,
-    })
-    if (paidUp !== true) {
-      sfx.error(); toast.error('Недостаточно ресурсов для улучшения!'); return
-    }
-
-    // Повышаем уровень здания
-    const newLevel = currentLevel + 1
-    await sb.from('buildings').update({ level: newLevel }).eq('id', building.id)
-
+    const newLevel = Number((upRes as any)?.level || currentLevel + 1)
     sfx.build()
     fetchAll()
+    toast.success(`${bt.label} улучшено до Ур.${newLevel}!`)
     addLog(`⬆️ Здание ${bt.label} улучшено до ${newLevel} уровня на (${building.hex_x},${building.hex_y})`)
     addEvent('success', '⬆️ Улучшение', `${bt.label} улучшен до ${newLevel} уровня на (${building.hex_x},${building.hex_y})`, { building: building.id, level: newLevel })
   }
@@ -303,16 +297,24 @@ export default function MapPage() {
   const addEvent = async (type: string, title: string, message: string, data?: any) => {
     if (!myGP) return
     try {
-      const { error } = await sb.from('event_log').insert({
-        player_id: myGP.id,
-        type,
-        title,
-        message,
-        data: data || {}
+      // Запись в журнал — только через сервер (прямой INSERT закрыт)
+      const { data: res, error } = await sb.rpc('log_my_event', {
+        p_type: type,
+        p_title: title,
+        p_message: message,
+        p_data: data || {},
+        p_player_id: myGP.id,
       })
       if (error) console.error('Error adding event:', error)
-      // Локально обновим через fetchEvents, но можно и сразу добавить
-      fetchEvents()
+      // E-11: сервер возвращает вставленную запись — кладём её сразу (без перечитывания
+      // всего списка), а дубль из realtime отсеиваем по id. Раньше после вставки шёл
+      // полный refetch, и realtime добавлял то же событие второй раз (дубли ключей).
+      const row = (res as any)?.event
+      if (row?.id) {
+        setEvents(prev => [row, ...prev.filter(e => e.id !== row.id)].slice(0, 50))
+      } else {
+        fetchEvents()
+      }
     } catch (e) {
       console.error('addEvent error:', e)
     }
@@ -328,6 +330,12 @@ export default function MapPage() {
       .order('created_at', { ascending: false })
       .limit(50)
     if (!error && data) setEvents(data)
+  }
+
+  /** E-11: вставка события из realtime — по id, без дублей */
+  const prependEvent = (row: any) => {
+    if (!row?.id) return
+    setEvents(prev => (prev.some(e => e.id === row.id) ? prev : [row, ...prev].slice(0, 50)))
   }
 
   // ── Проверка правил захвата/расширения ──
@@ -359,44 +367,83 @@ export default function MapPage() {
   }
 
   const fetchAll = async () => {
-    const [{ data:t },{ data:p },{ data:b },{ data:hr },{ data:dip },{ data:mt },{ data:terrData },{ data:costs }] = await Promise.all([
-      sb.from('territories').select('*'),
-      sb.from('players').select('*'),
-      sb.from('buildings').select('*').neq('status','destroyed'),
-      sb.from('hex_resources').select('*'),
-      sb.from('diplomacy').select('*'),
-      sb.from('map_tanks').select('*'),
-      sb.from('map_terrain').select('*'),
+    const sid = localStorage.getItem('gameSessionId')
+    const sessPromise = sid
+      ? sb.from('game_sessions').select('*').eq('id', sid).maybeSingle()
+      : Promise.resolve({ data: null })
+
+    // E-03: все выборки карты ограничены ТЕКУЩЕЙ комнатой на сервере (а не только фильтром на клиенте).
+    // Строки со session_id IS NULL — старые общие данные (легаси), их разрешает комнатаNULL-политика БД.
+    const roomQuery = (table: string, cols = '*') => {
+      const q = sb.from(table).select(cols)
+      return sid ? q.or(`session_id.eq.${sid},session_id.is.null`) : q
+    }
+    const playersQuery = sid
+      ? sb.from('players').select('*').or(`game_session_id.eq.${sid},game_session_id.is.null`)
+      : sb.from('players').select('*')
+
+    const [{ data:t },{ data:p },{ data:b },{ data:hr },{ data:dip },{ data:mt },{ data:terrData },{ data:costs },{ data:sess }] = await Promise.all([
+      roomQuery('territories'),
+      playersQuery,
+      sb.from('buildings').select('*').neq('status','destroyed').match(sid ? { session_id: sid } : {}),
+      roomQuery('hex_resources'),
+      roomQuery('diplomacy'),
+      roomQuery('map_tanks'),
+      roomQuery('map_terrain'),
       sb.from('building_costs').select('*'),
+      sessPromise,
     ])
-    if (t) setTerritories(t)
-    if (p) { setPlayers(p); setMyGP((prev:any) => prev ? p.find((pl:any)=>pl.id===prev.id)||prev : null) }
-    if (b) setBuildings(b)
-    if (hr) setHexRes(hr)
+    if (sess) setGameSession(sess)
+    // Фильтруем объекты по текущей комнате (если задана), сохраняя совместимость с общими строками (session_id === null)
+    if (t) setTerritories(sid ? t.filter((row: any) => !row.session_id || row.session_id === sid) : t)
+    if (p) {
+      const roomPlayers = sid ? p.filter((pl: any) => !pl.game_session_id || pl.game_session_id === sid) : p
+      setPlayers(roomPlayers.length > 0 ? roomPlayers : p)
+      setMyGP((prev:any) => prev ? p.find((pl:any)=>pl.id===prev.id)||prev : null)
+    }
+    if (b) setBuildings(sid ? b.filter((row: any) => !row.session_id || row.session_id === sid) : b)
+    if (hr) setHexRes(sid ? hr.filter((row: any) => !row.session_id || row.session_id === sid) : hr)
     if (dip) setDiplomacy(dip)
-    if (mt) setMapTanks(mt)
+    if (mt) setMapTanks(sid ? mt.filter((row: any) => !row.session_id || row.session_id === sid) : mt)
     if (costs && costs.length > 0) setServerCosts(costs as BuildingCostRow[])
     if (terrData) {
       // Карта создаётся СЕРВЕРОМ. Раньше при пустой карте клиент вызывал
       // init_session_map (клиенту она недоступна) и тут же снова fetchAll —
       // бесконечный цикл запросов. Теперь просто показываем понятное сообщение.
-      setTerrainMissing(terrData.length === 0)
-      if (terrData.length > 0) setTerrain(terrData)
+      const roomTerrain = sid ? terrData.filter((row: any) => !row.session_id || row.session_id === sid) : terrData
+      const effectiveTerrain = roomTerrain.length > 0 ? roomTerrain : terrData
+      setTerrainMissing(effectiveTerrain.length === 0)
+      if (effectiveTerrain.length > 0) setTerrain(effectiveTerrain)
     }
   }
 
   useEffect(() => {
     const savedId = localStorage.getItem('mapPlayerId')
     if (!savedId) { window.location.href = '/lobby'; return }
-    sb.from('players').select('*').eq('id', savedId).single().then(({ data }) => {
-      if (data) setMyGP(data)
-      else {
+
+    // A-17: Сначала дожидаемся входа в Auth, а при сетевой ошибке НЕ стираем localStorage!
+    ;(async () => {
+      await ensureAuth()
+      const { data, error } = await sb.from('players').select('*').eq('id', savedId).maybeSingle()
+      if (error) {
+        console.error('Ошибка загрузки государства:', error)
+        toast.warning('Временный сбой связи с сервером. Ваше государство сохранено — обновите страницу при восстановлении сети.')
+      } else if (data) {
+        setMyGP(data)
+        if (data.game_session_id && !localStorage.getItem('gameSessionId')) {
+          localStorage.setItem('gameSessionId', data.game_session_id)
+        }
+      } else {
+        // Запись действительно удалена из базы
         localStorage.removeItem('mapPlayerId')
         localStorage.removeItem('gameSessionId')
         window.location.href = '/lobby'
+        return
       }
-    })
-    fetchAll()
+      const { data: adm } = await sb.rpc('is_admin')
+      if (adm === true) setRealAdmin(true)
+      await fetchAll()
+    })()
 
     // ── Realtime: обновляем ТОЛЬКО изменившуюся таблицу ──
     // Раньше на любое изменение перезагружались все 7 таблиц сразу —
@@ -441,17 +488,34 @@ export default function MapPage() {
       } else if (table === 'diplomacy') {
         if (ev === 'DELETE') setDiplomacy(l => remove(l, old))
         else setDiplomacy(l => upsert(l, row))
+      } else if (table === 'game_sessions') {
+        const sid = localStorage.getItem('gameSessionId')
+        if (row && (!sid || row.id === sid)) {
+          setGameSession(row)
+          if (row.status === 'finished') setDismissedFinishModal(false)
+        }
       }
     }
 
-    const ch = sb.channel('map-rt-v2')
-      .on('postgres_changes',{event:'*',schema:'public',table:'territories'},   p => applyChange('territories', p))
-      .on('postgres_changes',{event:'*',schema:'public',table:'buildings'},     p => applyChange('buildings', p))
-      .on('postgres_changes',{event:'*',schema:'public',table:'hex_resources'}, p => applyChange('hex_resources', p))
-      .on('postgres_changes',{event:'*',schema:'public',table:'players'},       p => applyChange('players', p))
-      .on('postgres_changes',{event:'*',schema:'public',table:'map_tanks'},     p => applyChange('map_tanks', p))
-      .on('postgres_changes',{event:'*',schema:'public',table:'map_terrain'},   p => applyChange('map_terrain', p))
-      .on('postgres_changes',{event:'*',schema:'public',table:'diplomacy'},     p => applyChange('diplomacy', p))
+    // E-03: Realtime слушаем ТОЛЬКО события своей комнаты (серверный filter). Раньше
+    // подписка шла на все комнаты и каждая строка любой партии шла каждому игроку.
+    // Строки с session_id null (легаси) не нужны при работающей комнатной схеме; если
+    // комнаты ещё нет (sid === null) — фильтра нет и карта работает как раньше.
+    const sid = localStorage.getItem('gameSessionId')
+    const roomFilter = (table: string, column: string) =>
+      sid ? { event: '*' as const, schema: 'public' as const, table, filter: `${column}=eq.${sid}` }
+          : { event: '*' as const, schema: 'public' as const, table }
+    const forRoom = (p: any, column: string) => !sid || p.eventType === 'DELETE' || (!!p.new?.[column] && p.new[column] === sid)
+    const ch = sb.channel(`map-rt-v3-${sid ?? 'global'}`)
+      .on('postgres_changes', roomFilter('territories', 'session_id'),   p => { if (forRoom(p, 'session_id')) applyChange('territories', p) })
+      .on('postgres_changes', roomFilter('buildings', 'session_id'),     p => { if (forRoom(p, 'session_id')) applyChange('buildings', p) })
+      .on('postgres_changes', roomFilter('hex_resources', 'session_id'), p => { if (forRoom(p, 'session_id')) applyChange('hex_resources', p) })
+      .on('postgres_changes', roomFilter('players', 'game_session_id'), p => { if (forRoom(p, 'game_session_id')) applyChange('players', p) })
+      .on('postgres_changes', roomFilter('map_tanks', 'session_id'),     p => { if (forRoom(p, 'session_id')) applyChange('map_tanks', p) })
+      .on('postgres_changes', roomFilter('map_terrain', 'session_id'),   p => { if (forRoom(p, 'session_id')) applyChange('map_terrain', p) })
+      .on('postgres_changes', { ...roomFilter('diplomacy', 'session_id'), event: 'INSERT' }, p => { if (forRoom(p, 'session_id')) applyChange('diplomacy', p) })
+      .on('postgres_changes', sid ? { event: '*', schema: 'public', table: 'game_sessions', filter: `id=eq.${sid}` }
+                                  : { event: '*', schema: 'public', table: 'game_sessions' }, p => applyChange('game_sessions', p))
       .subscribe()
     return () => { sb.removeChannel(ch) }
   }, [])
@@ -466,10 +530,8 @@ export default function MapPage() {
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'event_log', filter: `player_id=eq.${myGP.id}` },
         (payload) => {
-          const newEvent = payload.new
-          setEvents(prev => [newEvent, ...prev].slice(0, 50))
-          // Здесь можно добавить уведомление (тост)
-          // Например, использовать alert или библиотеку уведомлений
+          // E-11: дедупликация по id (событие могло прийти из ответа RPC и из realtime)
+          prependEvent(payload.new)
         }
       )
       .subscribe()
@@ -554,23 +616,10 @@ export default function MapPage() {
     })
   }, [territories, cityAnimCounts])
 
-  const calculateStabilityForHex = (terrX:number, terrY:number, localBuildings:any[]): number => {
-    let stability = 0; let hasInfra = false
-    localBuildings.forEach(b => {
-      if (b.status !== 'completed') return
-      if (INFRA_BUILDING_IDS.has(b.building_type)) hasInfra = true
-      stability += 25
-    })
-    if (hasInfra) stability = Math.max(stability, 50)
-    return Math.min(stability, 100)
-  }
-  
+  // A-14: Стабильность пересчитывается триггером на сервере (trg_buildings_recalc_stability);
+  // клиент больше не перезаписывает territories.stability напрямую.
   const recalculateAllStability = async () => {
-    const updates = territories.map(t => {
-      const localBuilds = buildings.filter(b => b.hex_x===t.x && b.hex_y===t.y && b.status==='completed')
-      return sb.from('territories').update({ stability: calculateStabilityForHex(t.x,t.y,localBuilds) }).eq('id',t.id)
-    })
-    await Promise.all(updates); fetchAll()
+    await fetchAll()
   }
 
   useEffect(() => {
@@ -682,18 +731,43 @@ export default function MapPage() {
   const onHex = async (col:number,row:number,e:React.MouseEvent) => {
     e.stopPropagation()
     sfx.click()
+    if (gameSession?.status === 'finished') {
+      const terr = getT(col, row)
+      setInfoModal({ col, row, terr, player: terr ? getP(terr.owner_id) : null })
+      return
+    }
     const terr = getT(col,row)
 
     // Режим стрельбы танка
     if (tankFireMode && firingTank) {
-      // Только настоящий соседний гекс — у гекса их 6, а не 8.
-      // Раньше проверка была квадратной (dc<=1 && dr<=1) и разрешала
-      // выстрел «через угол» по гексу, который не является соседним.
       if (areNeighbors(col, row, firingTank.hex_x, firingTank.hex_y)) {
         const targetTerr = getT(col, row)
         if (!targetTerr || targetTerr.owner_id === myGP?.id) {
           sfx.error()
           toast.error('Цель должна быть вражеской территорией!')
+          return
+        }
+
+        // A-13: Выстрел из танка выполняется через серверную RPC
+        const { data: fireRes, error: fireErr } = await sb.rpc('fire_tank', {
+          p_tank_id: firingTank.id,
+          p_target_x: col,
+          p_target_y: row,
+          p_player_id: myPlayerId(),
+        })
+        if (fireErr) {
+          sfx.error()
+          notify(rpcErrorText('Ошибка выстрела танка', fireErr.message))
+          return
+        }
+        if (!(fireRes as any)?.ok) {
+          sfx.error()
+          const reason = (fireRes as any)?.reason
+          toast.error(
+            reason === 'too_far'   ? 'Танк может стрелять только по соседнему гексу!' :
+            reason === 'not_enemy' ? 'Цель должна быть вражеской территорией!' :
+            'Не удалось произвести выстрел'
+          )
           return
         }
 
@@ -703,25 +777,7 @@ export default function MapPage() {
         setTankFireAnim({ from: fromPos, to: toPos })
         sfx.cannon()
 
-        // Через 1 секунду — взрыв и уничтожение зданий
         setTimeout(async () => {
-          // Перечитываем здания с сервера: за 600 мс гекс мог сменить
-          // владельца, и по старому снимку мы снесли бы СВОИ постройки.
-          const { data: freshB } = await sb.from('buildings')
-            .select('*').eq('hex_x', col).eq('hex_y', row)
-          const { data: freshT } = await sb.from('territories')
-            .select('owner_id').eq('x', col).eq('y', row).maybeSingle()
-          // Если гекс уже наш — стрелять не по чему
-          if (freshT?.owner_id === myGP?.id) {
-            setTankFireAnim(null); setTankFireMode(false); setFiringTank(null)
-            return
-          }
-          for (const b of (freshB || [])) {
-            if (b.owner_id !== myGP?.id) await sb.from('buildings').delete().eq('id', b.id)
-          }
-          // Обновляем стабильность территории (может упасть)
-          await sb.from('territories').update({ stability: 0 }).eq('x', col).eq('y', row)
-          // Показываем взрыв
           setExplosionCells([{ col, row }])
           setTimeout(() => setExplosionCells([]), 2000)
           setTankFireAnim(null)
@@ -740,7 +796,22 @@ export default function MapPage() {
 
     if (tankMoveMode && selectedTank) {
       if (terr && terr.owner_id === myGP?.id) {
-        sb.from('map_tanks').update({hex_x:col,hex_y:row}).eq('id',selectedTank.id).then(()=>{ fetchAll(); addLog(`🛡️ Танк перемещён на (${col},${row})`) })
+        const { data: mvRes, error: mvErr } = await sb.rpc('move_tank', {
+          p_tank_id: selectedTank.id,
+          p_to_x: col,
+          p_to_y: row,
+          p_player_id: myPlayerId(),
+        })
+        if (mvErr) {
+          sfx.error()
+          notify(rpcErrorText('Ошибка перемещения танка', mvErr.message))
+        } else if (!(mvRes as any)?.ok) {
+          sfx.error()
+          toast.error('Танк может двигаться только по своим гексам!')
+        } else {
+          fetchAll()
+          addLog(`🛡️ Танк перемещён на (${col},${row})`)
+        }
         setTankMoveMode(false); setSelectedTank(null)
       } else { sfx.error(); toast.error('Танк может двигаться только по своим гексам!') }
       return
@@ -755,9 +826,7 @@ export default function MapPage() {
 
     if (deleteMode && terr) {
       // Удалять территории может только администратор.
-      // Раньше кнопка была доступна любому игроку, и он мог
-      // снести чужие земли вместе со зданиями.
-      if (!myGP?.is_admin) {
+      if (!realAdmin && !myGP?.is_admin) {
         sfx.error()
         toast.error('Удалять территории может только администратор.')
         setDeleteMode(false)
@@ -771,14 +840,10 @@ export default function MapPage() {
       })
       if (!okDel) return
 
-      // Сначала здания, потом территорию; ошибки проверяем,
-      // иначе лог сообщал бы об удалении, которого не было.
-      const { error: bErr } = await sb.from('buildings').delete().eq('territory_id', terr.id)
-      if (bErr) { sfx.error(); toast.error('Ошибка удаления зданий: ' + bErr.message); return }
-      const { error: tErr } = await sb.from('territories').delete().eq('id', terr.id)
-      if (tErr) { sfx.error(); toast.error('Ошибка удаления территории: ' + tErr.message); return }
+      const { error: delErr } = await sb.rpc('admin_delete_territory', { p_territory: terr.id })
+      if (delErr) { sfx.error(); notify(rpcErrorText('Ошибка удаления территории', delErr.message)); return }
 
-      await recalculateAllStability()
+      await fetchAll()
       addLog(`🗑 Территория (${col},${row}) удалена`)
       addEvent('warning', '🗑 Территория удалена', `Территория (${col},${row}) удалена администратором`, { col, row })
       return
@@ -1013,7 +1078,7 @@ export default function MapPage() {
 
   const doCapture = async () => {
     if(!myGP||!capturePanel) return
-    const {col,row,terr} = capturePanel
+    const {col,row} = capturePanel
     const cp = players.find(p=>p.id===myGP.id)||myGP
 
     const fortOnTarget = getBs(col,row).find(b=>b.building_type==='fortification')
@@ -1029,63 +1094,67 @@ export default function MapPage() {
       sfx.error(); toast.error(`Для захвата нужно ${costMoney}$ и ${costSoldiers} солдат.`); return
     }
 
-    // Захватываем только если гекс всё ещё чужой.
-    // Если за время открытия панели его уже занял кто-то другой —
-    // update не затронет ни одной строки, и мы это заметим.
-    const { data: taken, error: capErr } = await sb.from('territories')
-      .update({ owner_id: myGP.id, stability: 0 })
-      .eq('id', terr.id)
-      .neq('owner_id', myGP.id)     // не свой — иначе захват самого себя
-      .select()
-
-    if (capErr) { sfx.error(); toast.error('Ошибка захвата: ' + capErr.message); return }
-    if (!taken || taken.length === 0) {
-      sfx.error(); toast.warning('Гекс уже занят или больше не доступен — обновите карту.')
-      setCapturePanel(null); fetchAll(); return
-    }
-
-    // Деньги и солдат списываем только после успешного захвата —
-    // и атомарно, чтобы двойной клик не списал дважды.
-    const { data: paidCap, error: capPayErr } = await sb.rpc('spend_my_resources', {
-      d_money: costMoney, d_soldiers: costSoldiers,
+    // A-13: Атомарный захват территории через серверную RPC (без гонок и прямого UPDATE)
+    const { data: capRes, error: capErr } = await sb.rpc('capture_territory', {
+      p_x: col,
+      p_y: row,
+      p_player_id: myPlayerId(),
     })
-    // Проверяем И ошибку, И результат: если функция недоступна или упала,
-    // data === null, и раньше захват проходил БЕСПЛАТНО.
-    if (capPayErr || paidCap !== true) {
-      // Не хватило средств — возвращаем гекс прежнему владельцу
+    if (capErr) {
       sfx.error()
-      notify(capPayErr && /function|schema cache/i.test(capPayErr.message)
-        ? '⚠ База не обновлена: запустите supabase-setup-all.sql'
-        : '❌ Недостаточно денег или солдат для захвата.')
-      await sb.from('territories').update({ owner_id: terr.owner_id }).eq('id', terr.id)
+      notify(rpcErrorText('Ошибка захвата', capErr.message))
+      return
+    }
+    if (!(capRes as any)?.ok) {
+      sfx.error()
+      const reason = (capRes as any)?.reason
+      if (reason === 'fortified') toast.warning('На этом гексе стоит укрепление! Используйте танк для прорыва.')
+      else if (reason === 'too_far') toast.error('Слишком далеко от ваших земель (нужно в радиусе 2).')
+      else if (reason === 'no_resources') toast.error(`Для захвата нужно ${costMoney}$ и ${costSoldiers} солдат.`)
+      else if (reason === 'game_finished') toast.warning('Партия уже завершена.')
+      else toast.warning('Гекс уже занят или больше не доступен — обновите карту.')
       setCapturePanel(null); fetchAll(); return
     }
-    await sb.from('buildings').update({owner_id:myGP.id}).eq('territory_id',terr.id)
+
     sfx.capture(); setCapturePanel(null); fetchAll()
+    toast.success(`Территория (${col},${row}) захвачена!`)
     addLog(`⚔️ Территория (${col},${row}) захвачена!`)
-    addEvent('success', '⚔️ Захват', `Территория (${col},${row}) захвачена у ${capturePanel.player.name}`, { col, row, from: capturePanel.player.id })
+    addEvent('success', '⚔️ Захват', `Территория (${col},${row}) захвачена у ${capturePanel.player?.name || 'врага'}`, { col, row, from: capturePanel.player?.id })
   }
 
   const launchRocket = async () => {
     if(!myGP||!rocketTarget||!rocketSrc) return
 
-    // Списываем ракету СРАЗУ и атомарно. Раньше проверка и списание
-    // были разнесены на 1.5 сек — двойной клик давал два удара за одну
-    // ракету, а сама она уходила в минус.
-    const { data: spent, error: spentErr } = await sb.rpc('spend_my_resources', {
-      d_rockets: 1,
+    const targetSnap = { col: rocketTarget.col, row: rocketTarget.row }
+    const srcSnap = { col: rocketSrc.col, row: rocketSrc.row }
+
+    // A-13: Списание ракеты и расчёт разрушений выполняется атомарно на сервере
+    const { data: rRes, error: rErr } = await sb.rpc('fire_rocket', {
+      p_src_x: srcSnap.col,
+      p_src_y: srcSnap.row,
+      p_target_x: targetSnap.col,
+      p_target_y: targetSnap.row,
+      p_player_id: myPlayerId(),
     })
-    // Проверяем ошибку тоже — иначе при сбое ракета улетала бесплатно
-    if (spentErr || spent !== true) {
+    if (rErr) {
       sfx.error()
-      notify(spentErr && /function|schema cache/i.test(spentErr.message)
-        ? '⚠ База не обновлена: запустите supabase-setup-all.sql'
-        : 'Нет готовых ракет!')
+      notify(rpcErrorText('Ошибка запуска ракеты', rErr.message))
+      return
+    }
+    if (!(rRes as any)?.ok) {
+      sfx.error()
+      const reason = (rRes as any)?.reason
+      toast.error(
+        reason === 'no_launcher' ? 'На выбранном гексе нет ракетной установки!' :
+        reason === 'not_enemy'   ? 'Цель должна быть вражеской территорией!' :
+        reason === 'game_finished' ? 'Партия уже завершена!' :
+        'Нет готовых ракет!'
+      )
       return
     }
 
-    const fromHex = hexCenter(rocketSrc.col,rocketSrc.row)
-    const toHex   = hexCenter(rocketTarget.col,rocketTarget.row)
+    const fromHex = hexCenter(srcSnap.col,srcSnap.row)
+    const toHex   = hexCenter(targetSnap.col,targetSnap.row)
     setRocketAnim({from:fromHex,to:toHex})
     sfx.launch()
     setRocketMode(false)
@@ -1093,21 +1162,14 @@ export default function MapPage() {
     setTimeout(async () => {
       setRocketAnim(null)
       sfx.explosion()
-      const affected = hexesInRadius(rocketTarget.col,rocketTarget.row,3)
+      const affected = hexesInRadius(targetSnap.col,targetSnap.row,3)
       setRedFlashCells(affected)
       setExplosionCells(affected)
 
-      for(const h of affected){
-        const t = getT(h.col,h.row)
-        if(t && t.owner_id!==myGP.id){
-          await sb.from('buildings').delete().eq('territory_id',t.id)
-          await sb.from('territories').update({stability:0}).eq('id',t.id)
-        }
-      }
       setTimeout(()=>{ setRedFlashCells([]); setExplosionCells([]) },2500)
       setRocketSrc(null); setRocketTarget(null); fetchAll()
-      addLog(`🚀 Ракетный удар по (${rocketTarget.col},${rocketTarget.row})!`)
-      addEvent('danger', '🚀 Ракетный удар', `Удар по (${rocketTarget.col},${rocketTarget.row})! Поражено ${affected.length} гексов`, { target: rocketTarget, radius: 3 })
+      addLog(`🚀 Ракетный удар по (${targetSnap.col},${targetSnap.row})!`)
+      addEvent('danger', '🚀 Ракетный удар', `Удар по (${targetSnap.col},${targetSnap.row})! Разрушено зданий: ${(rRes as any)?.destroyed ?? 0}`, { target: targetSnap, radius: 3 })
     },1500)
   }
 
@@ -1143,35 +1205,51 @@ export default function MapPage() {
   const doDemolish = async (buildingId: string) => {
     if(!myGP||!demolishPanel) return
     const building = demolishPanel.buildings.find((b:any)=>b.id===buildingId)
-    await sb.from('buildings').delete().eq('id',buildingId)
-    const {data:freshBuildsOnHex} = await sb.from('buildings').select('*').eq('hex_x',demolishPanel.col).eq('hex_y',demolishPanel.row).eq('status','completed')
-    const freshLocal = freshBuildsOnHex||[]
-    let newStab=0; let hasInfra=false
-    freshLocal.forEach((b:any)=>{ if(INFRA_BUILDING_IDS.has(b.building_type)) hasInfra=true; newStab+=25 })
-    if(hasInfra) newStab=Math.max(newStab,50)
-    newStab=Math.min(newStab,100)
-    await sb.from('territories').update({stability:newStab}).eq('id',demolishPanel.terr.id)
+    const { data: demRes, error: demErr } = await sb.rpc('demolish_building', {
+      p_building_id: buildingId,
+      p_player_id: myPlayerId(),
+    })
+    if (demErr) {
+      sfx.error()
+      notify(rpcErrorText('Ошибка разбора постройки', demErr.message))
+      return
+    }
+    if (!(demRes as any)?.ok) {
+      sfx.error()
+      toast.error('Не удалось разобрать здание')
+      return
+    }
+    const remainingList = demolishPanel.buildings.filter((b: any) => b.id !== buildingId)
+    if (remainingList.length === 0) setDemolishPanel(null)
+    else setDemolishPanel({ ...demolishPanel, buildings: remainingList })
     fetchAll(); addLog(`💥 Здание разобрано на (${demolishPanel.col},${demolishPanel.row})`)
     addEvent('warning', '💥 Разбор', `Здание ${building?.name || ''} разобрано на (${demolishPanel.col},${demolishPanel.row})`, { col: demolishPanel.col, row: demolishPanel.row })
-    if(freshLocal.length<=1) setDemolishPanel(null)
   }
 
   const doAddResource = async (type:string) => {
     if(!resourceModal) return
-    const existing=getR(resourceModal.col,resourceModal.row)
-    if(existing) await sb.from('hex_resources').update({resource_type:type}).eq('id',existing.id)
-    else await sb.from('hex_resources').insert({x:resourceModal.col,y:resourceModal.row,resource_type:type,bonus_percent:15,is_claimed:false,claimed_by:null})
+    const { error } = await sb.rpc('admin_set_hex_resource', {
+      p_x: resourceModal.col,
+      p_y: resourceModal.row,
+      p_type: type,
+      p_session_id: gameSession?.id || localStorage.getItem('gameSessionId'),
+    })
+    if (error) { sfx.error(); notify(rpcErrorText('Ошибка изменения ресурса', error.message)); return }
     setResourceModal(null); fetchAll()
   }
 
   const doDiplo = async (type:'alliance'|'trade_war') => {
     if(!myGP||!dipModal) return
-    await sb.from('diplomacy').upsert([{from_player:myGP.id,to_player:dipModal.player.id,type,status:'pending'}],{onConflict:'from_player,to_player'})
-    await sb.from('notifications').insert([{player_id:dipModal.player.id,notification_type:'info',
-      title:type==='alliance'?'🤝 Предложение союза':'⚔️ Торговая война!',
-      message:type==='alliance'?`${myGP.name} предлагает союз`:`${myGP.name} объявил войну!`,
-      priority:type==='trade_war'?'high':'medium'
-    }])
+    const { data: dipRes, error: dipErr } = await sb.rpc('propose_diplomacy', {
+      p_to_player: dipModal.player.id,
+      p_type: type,
+      p_player_id: myPlayerId(),
+    })
+    if (dipErr || !(dipRes as any)?.ok) {
+      sfx.error()
+      notify(rpcErrorText('Ошибка дипломатии', dipErr?.message || 'не удалось отправить'))
+      return
+    }
     sfx.select(); setDipModal(null); addLog(`📨 Дипломатия: ${type} с ${dipModal.player.name}`)
     addEvent('info', '🌐 Дипломатия', type === 'alliance' ? `Предложение союза отправлено ${dipModal.player.name}` : `Торговая война объявлена ${dipModal.player.name}`, { with: dipModal.player.id, type })
   }
@@ -1264,6 +1342,7 @@ export default function MapPage() {
         myGP={myGP}
         deleteMode={deleteMode}
         onToggleDelete={() => { setDeleteMode(v => !v); setExpandMode(false); sfx.click() }}
+        isAdmin={realAdmin || myGP?.is_admin === true}
         expandMode={expandMode}
         onCancelExpand={() => { setExpandMode(false); setExpandId(null); sfx.click() }}
         tankMoveMode={tankMoveMode}
@@ -1327,6 +1406,40 @@ export default function MapPage() {
       )}
 
       <div className="max-w-[1600px] mx-auto p-3">
+        {gameSession?.status === 'finished' && (
+          <div className="rounded-2xl p-4 mb-3 border border-yellow-500/50 bg-gradient-to-r from-yellow-950/50 to-amber-950/30 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <span className="text-2xl">🏆</span>
+              <div>
+                <p className="text-sm font-black text-yellow-400 uppercase">Партия завершена</p>
+                <p className="text-xs text-zinc-300">
+                  {gameSession.winner_id
+                    ? `Победитель: ${players.find(p => p.id === gameSession.winner_id)?.name || 'Определён'}`
+                    : 'Результат: Ничья / Игра остановлена'}
+                  {' · '}Карта доступна в режиме просмотра.
+                </p>
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setDismissedFinishModal(false)}
+                className="px-4 py-2 rounded-xl bg-yellow-500 hover:bg-yellow-400 text-black font-black text-xs transition-all"
+              >
+                🏆 Итоги
+              </button>
+              <button
+                onClick={() => {
+                  localStorage.removeItem('gameSessionId')
+                  localStorage.removeItem('mapPlayerId')
+                  window.location.href = '/lobby'
+                }}
+                className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-white font-bold text-xs transition-all"
+              >
+                В лобби →
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className={`rounded-xl p-2.5 mb-3 border text-xs font-medium transition-all ${
           deleteMode?'bg-red-900/20 border-red-500/30 text-red-400':
@@ -1606,8 +1719,11 @@ export default function MapPage() {
       {infoModal && (
         <InfoModal
           infoModal={infoModal}
+          myGP={myGP}
+          buildingTypes={buildingTypes}
           getBs={getBs}
           getR={getR}
+          onUpgrade={gameSession?.status === 'finished' ? undefined : doUpgrade}
           onClose={() => setInfoModal(null)}
         />
       )}
@@ -1627,13 +1743,82 @@ export default function MapPage() {
           getR={getR}
           onAddResource={doAddResource}
           onDeleteResource={async () => {
-            const r = getR(resourceModal.col, resourceModal.row)
-            if (r) await sb.from('hex_resources').delete().eq('id', r.id)
+            const { error } = await sb.rpc('admin_set_hex_resource', {
+              p_x: resourceModal.col,
+              p_y: resourceModal.row,
+              p_type: null,
+              p_session_id: gameSession?.id || localStorage.getItem('gameSessionId'),
+            })
+            if (error) { sfx.error(); notify(rpcErrorText('Ошибка удаления ресурса', error.message)); return }
             setResourceModal(null); fetchAll()
           }}
           onClose={() => setResourceModal(null)}
         />
       )}
+
+      {/* A-18: Полноценный экран победителя и завершения партии */}
+      {gameSession?.status === 'finished' && !dismissedFinishModal && (() => {
+        const winner = gameSession.winner_id ? players.find(p => p.id === gameSession.winner_id) : null
+        const isWinner = Boolean(winner && myGP && winner.id === myGP.id)
+        return (
+          <div className="fixed inset-0 bg-black/85 backdrop-blur-md flex items-center justify-center z-[500] p-4 nexus-backdrop">
+            <div className="bg-gradient-to-b from-[#1a1f2a] to-[#0f1219] border border-yellow-500/40 rounded-3xl p-8 max-w-lg w-full shadow-2xl nexus-fade-up text-center">
+              <div className="text-6xl mb-3">{winner ? '🏆' : '🤝'}</div>
+              <p className="text-xs font-black uppercase tracking-widest text-yellow-500 mb-1">Партия завершена</p>
+              <h2 className="text-3xl font-black text-white mb-2">
+                {winner ? `Победа: ${winner.name}` : 'Ничья!'}
+              </h2>
+              {winner && (
+                <p className="text-sm text-zinc-400 mb-5">
+                  {isWinner ? 'Поздравляем! Ваша держава одержала верх!' : 'Экономика остановлена, итоги зафиксированы.'}
+                </p>
+              )}
+
+              <div className="bg-black/40 border border-zinc-800 rounded-2xl p-4 mb-6 text-left max-h-56 overflow-y-auto">
+                <p className="text-[10px] font-black uppercase text-zinc-500 mb-2">Итоговый рейтинг</p>
+                <div className="space-y-2">
+                  {sortedPlayers.map((p, idx) => {
+                    const tc = territories.filter(t => t.owner_id === p.id).length
+                    const isW = winner && p.id === winner.id
+                    return (
+                      <div key={p.id} className={`flex items-center justify-between px-3 py-2 rounded-xl border ${isW ? 'border-yellow-500/50 bg-yellow-500/10' : 'border-zinc-800/80 bg-zinc-900/50'}`}>
+                        <div className="flex items-center gap-2.5">
+                          <span className="text-xs font-black text-zinc-400 w-5">{idx + 1}.</span>
+                          <span className="w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: p.color }} />
+                          <span className="text-sm font-bold text-white">{p.name}</span>
+                          {isW && <span className="text-xs">👑</span>}
+                        </div>
+                        <div className="text-xs font-mono text-zinc-300">
+                          🗺️{tc} · <span className="text-emerald-400 font-bold">${Math.floor(p.money || 0).toLocaleString()}</span>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="flex gap-3">
+                <button
+                  onClick={() => setDismissedFinishModal(true)}
+                  className="flex-1 py-3.5 rounded-2xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 font-bold text-sm transition-all"
+                >
+                  Осмотреть карту
+                </button>
+                <button
+                  onClick={() => {
+                    localStorage.removeItem('gameSessionId')
+                    localStorage.removeItem('mapPlayerId')
+                    window.location.href = '/lobby'
+                  }}
+                  className="flex-1 py-3.5 rounded-2xl bg-gradient-to-r from-yellow-500 to-yellow-600 hover:from-yellow-400 hover:to-yellow-500 text-black font-black text-sm transition-all"
+                >
+                  Новая игра →
+                </button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
 
       {showEventLog && (
         <EventLog events={events} onClose={() => setShowEventLog(false)} />

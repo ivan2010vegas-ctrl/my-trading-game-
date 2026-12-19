@@ -1,11 +1,11 @@
 'use client'
 import { useEffect, useState, useRef, useCallback } from 'react'
-import { createClient } from '@supabase/supabase-js'
 import Link from 'next/link'
 import { toast } from '../components/Notifications'
-import { loadWallet, changeBalance } from '@/lib/wallet'
-
-const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!)
+import { loadWallet } from '@/lib/wallet'
+// E-01: единый клиент Supabase — свой createClient плодил вторую сессию
+// и второй WebSocket (гонка refresh-token → разлогин анонимного игрока).
+import { supabase as sb } from '@/lib/supabase'
 
 const toUSD   = (a: number, r: number) => Math.round(a * r * 100) / 100
 const fromUSD = (u: number, r: number) => r > 0 ? Math.round(u / r * 10000) / 10000 : 0
@@ -35,7 +35,10 @@ function CandleChart({ candles, onAddCandle }: { candles: any[], onAddCandle?: (
   const [hovered, setHovered] = useState<number | null>(null)
   if (!candles || candles.length < 2) return (
     <div className="w-full h-full flex items-center justify-center">
-      <div className="text-center"><div className="text-4xl mb-2">📊</div><p className="text-zinc-600 text-sm animate-pulse">Загрузка...</p></div>
+      <div className="text-center"><div className="text-4xl mb-2">📊</div>
+        <p className="text-zinc-500 text-sm">История курса ещё собирается</p>
+        <p className="text-zinc-600 text-[11px] mt-1">График появится после первых серверных тиков рынка (раз в ~55 с)</p>
+      </div>
     </div>
   )
   const W = 800, H = 280, padL = 8, padR = 65, padT = 16, padB = 28
@@ -150,8 +153,39 @@ export default function ExchangePage() {
   const [newRate, setNewRate] = useState('0.01')
   const [creating, setCreating] = useState(false)
 
-  const priceRef = useRef<Record<string, number>>({})
   const timerRef = useRef<NodeJS.Timeout | null>(null)
+  const refreshingRef = useRef(false)
+
+  // D-10: история курсов из currency_price_history (реальные точки, а не случайные числа).
+  // Загружаем ПОСЛЕДНИЕ 120 точек валюты и строим свечи по соседним парам.
+  const loadCurrencyHistory = useCallback(async (currencyId: string, ticker: string) => {
+    const { data: hist } = await sb
+      .from('currency_price_history')
+      .select('rate, created_at')
+      .eq('currency_id', currencyId)
+      .order('created_at', { ascending: false })
+      .limit(120)
+
+    const points = (hist || [])
+      .map((h: any) => ({ rate: Number(h.rate) || 0, created_at: h.created_at as string }))
+      .filter((p) => p.rate > 0)
+      .reverse()
+
+    const built: any[] = []
+    for (let i = 0; i < points.length - 1; i++) {
+      const a = points[i]
+      const b = points[i + 1]
+      built.push({
+        time: b.created_at,
+        open: a.rate,
+        close: b.rate,
+        high: Math.max(a.rate, b.rate),
+        low: Math.min(a.rate, b.rate),
+      })
+    }
+    setCandles(prev => ({ ...prev, [ticker]: built }))
+    setSparkData(prev => ({ ...prev, [ticker]: points.slice(-30).map(p => p.rate) }))
+  }, [])
 
   const fetchAll = useCallback(async () => {
     const pid = localStorage.getItem('selectedPlayerId')
@@ -161,19 +195,10 @@ export default function ExchangePage() {
     ])
     if (curs) {
       setCurrencies(curs)
-      curs.forEach((c: any) => { priceRef.current[c.ticker] = c.current_rate })
-      // Инициализируем/обновляем спарклайны
-      setSparkData(prev => {
-        const next = { ...prev }
-        curs.forEach((c: any) => {
-          if (!next[c.ticker]) {
-            const base = c.current_rate
-            next[c.ticker] = Array.from({ length: 20 }, (_, i) => base * (1 + (Math.random() * 0.08 - 0.04) * (i / 20)))
-          }
-        })
-        return next
-      })
+      // D-10: графики — только по записанной истории (D-09: таблица currency_price_history)
+      curs.forEach((c: any) => { loadCurrencyHistory(c.id, c.ticker) })
       if (!selectedCur && curs.length > 0) setSelectedCur(curs[0].ticker)
+      else if (selectedCur && !curs.some((c: any) => c.ticker === selectedCur) && curs.length > 0) setSelectedCur(curs[0].ticker)
     }
     if (allH) setAllHoldings(allH)
     if (pid) {
@@ -187,90 +212,32 @@ export default function ExchangePage() {
       const myH = allH?.filter((h: any) => String(h.user_id) === String(pid)) || []
       setMyHoldings(myH)
     }
-  }, [selectedCur])
+  }, [selectedCur, loadCurrencyHistory])
 
-  // Генерация свечей для валюты
-  const buildCandles = useCallback((ticker: string, rate: number) => {
-    const now = Date.now()
-    const result: any[] = []
-    let p = rate
-    for (let i = 60; i >= 0; i--) {
-      const open = p
-      const d = (Math.random() * 2 - 1) * p * 0.04 * Math.random()
-      const close = Math.max(p * 0.01, open + d)
-      result.push({
-        time: new Date(now - i * 30000).toISOString(),
-        open: Math.round(open * 100000) / 100000,
-        close: Math.round(close * 100000) / 100000,
-        high: Math.max(open, close) * (1 + Math.random() * 0.008),
-        low: Math.min(open, close) * (1 - Math.random() * 0.008)
-      })
-      p = close
-    }
-    return result
-  }, [])
-
-  // Тик цен каждые 30 сек — добавляем новую свечу и меняем rate ±2%
-  const tick = useCallback(async () => {
-    const { data: curs } = await sb.from('custom_currencies').select('*').eq('is_active', true)
-    if (!curs?.length) return
-    const updates: any[] = []
-    curs.forEach((c: any) => {
-      const old = c.current_rate
-      const delta = (Math.random() * 2 - 1) * old * 0.02 * Math.random()
-      const newRate = Math.max(0.00001, Math.round((old + delta) * 100000) / 100000)
-      updates.push({ id: c.id, ticker: c.ticker, newRate, old })
-    })
-    for (const u of updates) {
-      await sb.from('custom_currencies').update({ current_rate: u.newRate }).eq('id', u.id)
-    }
-    // Обновляем свечи
-    setCandles(prev => {
-      const next = { ...prev }
-      updates.forEach(u => {
-        const prev_candles = next[u.ticker] || []
-        if (prev_candles.length === 0) return
-        const last = prev_candles[prev_candles.length - 1]
-        const newCandle = {
-          time: new Date().toISOString(),
-          open: last.close,
-          close: u.newRate,
-          high: Math.max(last.close, u.newRate) * (1 + Math.random() * 0.005),
-          low: Math.min(last.close, u.newRate) * (1 - Math.random() * 0.005)
-        }
-        next[u.ticker] = [...prev_candles.slice(-99), newCandle]
-      })
-      return next
-    })
-    // Обновляем спарклайны
-    setSparkData(prev => {
-      const next = { ...prev }
-      updates.forEach(u => {
-        next[u.ticker] = [...(next[u.ticker] || []).slice(-29), u.newRate]
-      })
-      return next
-    })
-    await fetchAll()
-  }, [fetchAll])
-
+  // D-09: тик валют — ТОЛЬКО на сервере (run_market_ticks, try_lock 55 с), остальные клиенты получают
+  // его результат по realtime (custom_currencies / currency_price_history). Клиент ничего не «тикает»
+  // локально и не генерирует свечи — только перечитывает историю.
   useEffect(() => {
     fetchAll()
-    const ch = sb.channel('ex-rt')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'custom_currencies' }, fetchAll)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'currency_holdings' }, fetchAll)
-      .subscribe()
-    timerRef.current = setInterval(tick, 30000)
-    return () => { sb.removeChannel(ch); if (timerRef.current) clearInterval(timerRef.current) }
-  }, [])
-
-  // Инициализируем свечи при выборе валюты
-  useEffect(() => {
-    if (!selectedCur) return
-    if (!candles[selectedCur]) {
-      const cur = currencies.find(c => c.ticker === selectedCur)
-      if (cur) setCandles(prev => ({ ...prev, [selectedCur]: buildCandles(selectedCur, cur.current_rate) }))
+    let reloadTimer: ReturnType<typeof setTimeout> | null = null
+    const scheduleReload = () => {
+      if (reloadTimer) clearTimeout(reloadTimer)
+      reloadTimer = setTimeout(() => { fetchAll() }, 900)
     }
-  }, [selectedCur, currencies])
+    const ch = sb.channel('ex-rt')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'custom_currencies' }, scheduleReload)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'currency_price_history' }, scheduleReload)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'currency_holdings' }, scheduleReload)
+      .subscribe()
+    // страховочное обновление (если realtime-сообщение потерялось), не тик
+    timerRef.current = setInterval(() => {
+      if (refreshingRef.current) return
+      refreshingRef.current = true
+      fetchAll().finally(() => { refreshingRef.current = false })
+    }, 30000)
+    return () => { sb.removeChannel(ch); if (reloadTimer) clearTimeout(reloadTimer); if (timerRef.current) clearInterval(timerRef.current) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   // ── Конвертация валют ────────────────────────────────────────────────────
   const calcConvert = useCallback(() => {
@@ -296,47 +263,36 @@ export default function ExchangePage() {
 
   const executeConvert = async () => {
     if (!player || !fromAmt || !fromCur || !toCur || convertResult === null) return
+    if (fromCur === toCur) { setConvertMsg('❌ Выберите разные валюты для обмена'); return }
     const amt = parseFloat(fromAmt)
     if (isNaN(amt) || amt <= 0) return
     setConverting(true)
     setConvertMsg(null)
     try {
-      // 1. Снимаем fromCur
-      if (fromCur === 'USD') {
-        const usdNeeded = amt
-        if (player.balance < usdNeeded) { setConvertMsg('❌ Недостаточно USD'); setConverting(false); return }
-        // Через общий кошелёк, чтобы не разойтись с картой
-        await changeBalance(-usdNeeded)
-      } else {
-        const fromH = myHoldings.find((h: any) => h.custom_currencies?.ticker === fromCur)
-        if (!fromH || fromH.amount < amt) { setConvertMsg(`❌ Недостаточно ${fromCur}`); setConverting(false); return }
-        await sb.from('currency_holdings').update({ amount: Math.round((fromH.amount - amt) * 10000) / 10000 }).eq('id', fromH.id)
+      // A-20: Атомарный обмен валют на сервере (с проверкой баланса и защитой от from === to)
+      const { data: res, error } = await sb.rpc('market_convert_currency', {
+        p_from: fromCur,
+        p_to: toCur,
+        p_amount: amt,
+        p_actor_id: player.id,
+      })
+      if (error) {
+        setConvertMsg(/function|schema cache/i.test(error.message) ? '❌ Запустите supabase-p0-complete.sql' : '❌ Ошибка: ' + error.message)
+        setConverting(false)
+        return
       }
-      // 2. Начисляем toCur
-      if (toCur === 'USD') {
-        await changeBalance(convertResult)
-      } else {
-        const toH = myHoldings.find((h: any) => h.custom_currencies?.ticker === toCur)
-        const toCurObj = currencies.find(c => c.ticker === toCur)
-        if (!toCurObj) { setConvertMsg('❌ Валюта не найдена'); setConverting(false); return }
-        if (toH) {
-          await sb.from('currency_holdings').update({ amount: Math.round((toH.amount + convertResult) * 10000) / 10000 }).eq('id', toH.id)
-        } else {
-          await sb.from('currency_holdings').insert([{ user_id: player.id, currency_id: toCurObj.id, amount: convertResult }])
-        }
+      if (!(res as any)?.ok) {
+        const r = (res as any)?.reason
+        setConvertMsg(
+          r === 'same_currency' ? '❌ Нельзя обменивать валюту саму на себя' :
+          r === 'no_funds'      ? `❌ Недостаточно ${fromCur}` :
+          '❌ Обмен не выполнен'
+        )
+        setConverting(false)
+        return
       }
-      // 3. Запись транзакции
-      const fromCurObj = currencies.find(c => c.ticker === fromCur)
-      const toCurObj2  = currencies.find(c => c.ticker === toCur)
-      await sb.from('currency_transactions').insert([{
-        from_user_id: player.id, to_user_id: player.id,
-        currency_id: fromCurObj?.id || toCurObj2?.id || null,
-        amount: amt, rate_at_time: fromCurObj?.current_rate || 1,
-        usd_equivalent: fromCur === 'USD' ? amt : toUSD(amt, fromCurObj?.current_rate || 1),
-        tx_type: 'convert',
-        description: `${amt} ${fromCur} → ${convertResult} ${toCur}`
-      }])
-      setConvertMsg(`✅ ${fmt(amt)} ${fromCur} → ${fmt(convertResult)} ${toCur}`)
+      const received = Number((res as any)?.received ?? convertResult)
+      setConvertMsg(`✅ ${fmt(amt)} ${fromCur} → ${fmt(received)} ${toCur}`)
       setFromAmt('')
       setConvertResult(null)
       await fetchAll()
@@ -349,65 +305,46 @@ export default function ExchangePage() {
   // ── Создание валюты ──────────────────────────────────────────────────────
 const createCurrency = async () => {
   if (!player || !newName || !newTicker || !newSupply || !newRate) return
-  setCreating(true)
-
-  // Проверка на существующую валюту (только одна)
-  const { data: existing } = await sb.from('custom_currencies')
-    .select('id').eq('owner_id', player.id).eq('is_active', true).maybeSingle()
-  if (existing) {
-    toast.warning('У вас уже есть активная валюта. Сначала удалите или деактивируйте её.')
-    setCreating(false)
-    return
-  }
-
   const supply = parseInt(newSupply)
   const rate = parseFloat(newRate)
+  if (isNaN(supply) || supply < 1) { toast.error('Эмиссия должна быть положительным числом!'); return }
+  if (isNaN(rate) || rate <= 0) { toast.error('Курс валюты должен быть больше нуля!'); return }
   const costUSD = Math.round(supply * rate * 100) / 100 // стоимость эмиссии в USD
+  if (costUSD < 0.01) { toast.error('Стоимость эмиссии слишком мала (минимум $0.01)'); return }
 
   if (player.balance < costUSD) {
     toast.error(`Недостаточно средств! Нужно $${costUSD.toLocaleString()}, у вас $${player.balance.toLocaleString()}`)
-    setCreating(false)
     return
   }
 
-  // 1. Сначала создаём валюту, и только потом списываем деньги —
-  //    иначе при ошибке игрок терял средства без результата.
-  const { error, data: newC } = await sb.from('custom_currencies').insert([{
-    name: newName,
-    ticker: newTicker.toUpperCase(),
-    emoji: newEmoji,
-    total_supply: supply,
-    current_rate: rate,
-    owner_id: player.id,
-    is_active: true
-  }]).select().single()
-
+  setCreating(true)
+  // A-20: Атомарный выпуск валюты и списание средств на сервере
+  const { data: res, error } = await sb.rpc('market_create_currency', {
+    p_name: newName.trim(),
+    p_ticker: newTicker.trim().toUpperCase(),
+    p_emoji: newEmoji,
+    p_supply: supply,
+    p_rate: rate,
+    p_actor_id: player.id,
+  })
   if (error) {
-    toast.error('Ошибка: ' + error.message)
+    toast.error(/function|schema cache/i.test(error.message) ? 'Запустите supabase-p0-complete.sql' : 'Ошибка: ' + error.message)
+    setCreating(false)
+    return
+  }
+  if (!(res as any)?.ok) {
+    const r = (res as any)?.reason
+    toast.error(
+      r === 'already_exists' ? 'У вас уже есть активная валюта.' :
+      r === 'ticker_taken'   ? 'Этот тикер уже занят!' :
+      r === 'no_funds'       ? 'Недостаточно средств для эмиссии!' :
+      'Не удалось создать валюту (проверьте тикер и параметры)'
+    )
     setCreating(false)
     return
   }
 
-  // 2. Теперь списываем деньги через общий кошелёк
-  await changeBalance(-costUSD)
-
-  // 3. Выдаём игроку всю эмиссию (он её купил)
-  if (newC) {
-    await sb.from('currency_holdings').insert([{
-      user_id: player.id,
-      currency_id: newC.id,
-      amount: supply
-    }])
-  }
-
-  // 4. Оповещение (опционально) – можно добавить уведомление
-  await sb.from('notifications').insert([{
-    player_id: player.id,
-    notification_type: 'info',
-    title: '💰 Валюта создана!',
-    message: `Вы выпустили ${newTicker} (${supply} шт) за $${costUSD.toLocaleString()}`,
-    priority: 'low'
-  }])
+  toast.success(`Валюта ${newTicker.trim().toUpperCase()} успешно выпущена!`)
 
   // Сброс формы и обновление данных
   setShowCreateModal(false)
@@ -454,7 +391,7 @@ const createCurrency = async () => {
             </button>
             <div className="flex items-center gap-1.5">
               <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse"/>
-              <span className="text-[10px] text-zinc-500 font-bold">Live · 30с</span>
+              <span className="text-[10px] text-zinc-500 font-bold">Live · тик на сервере</span>
             </div>
           </div>
         </div>
@@ -520,7 +457,7 @@ const createCurrency = async () => {
                 ].map(([l,v,c]) => (
                   <span key={String(l)}><span className="text-zinc-600">{l}: </span><span className={`font-mono font-bold ${c}`}>{Number(v)?.toFixed(5)}</span></span>
                 ))}
-                <span className="ml-auto text-zinc-600">Свеча = 30 сек · {selectedCandles.length} свечей</span>
+                <span className="ml-auto text-zinc-600">{selectedCandles.length > 0 ? `Реальная история · ${selectedCandles.length} свечей` : 'История курса ещё собирается'}</span>
               </div>
             </div>
           )}

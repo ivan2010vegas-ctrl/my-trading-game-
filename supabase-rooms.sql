@@ -1,3 +1,17 @@
+-- ⛔ B-02: ЗАЩИТА ОТ ПОВТОРНОГО ЗАПУСКА УСТАРЕВШЕГО СКРИПТА
+-- Этот файл переопределяет функции/политики более поздних миграций и после
+-- supabase-b-complete.sql ОТКАТИЛ БЫ защиту БД. Поэтому он отказывается запускаться.
+-- Актуальный порядок установки — в файле SQL-ПОРЯДОК.md.
+do $guard$
+begin
+  if to_regclass('public.nexus_migrations') is not null then
+    if exists (select 1 from public.nexus_migrations where name = 'b-complete') then
+      raise exception 'ФАЙЛ УСТАРЕЛ: база уже обновлена до supabase-b-complete.sql. Повторный запуск откатил бы защиту. См. SQL-ПОРЯДОК.md'
+        using errcode = 'P0001';
+    end if;
+  end if;
+end
+$guard$;
 -- ============================================================
 --  ИЗОЛЯЦИЯ КОМНАТ — ИСПРАВЛЕННАЯ ВЕРСИЯ
 --
@@ -80,6 +94,41 @@ begin
   raise notice '';
 end $$;
 
+-- ── B-04: СНАЧАЛА снимаем глобальные уникальные (x,y), ПОТОМ копируем карту ──
+-- Раньше копирование шло до удаления индексов: «on conflict do nothing» молча
+-- ничего не вставлял (координаты уже были заняты общей картой).
+do $$
+declare r record;
+begin
+  for r in
+    select c.conrelid::regclass::text as tbl, c.conname as nm
+      from pg_constraint c
+     where c.contype = 'u'
+       and c.conrelid in ('public.territories'::regclass, 'public.map_terrain'::regclass, 'public.hex_resources'::regclass)
+       and (select array_agg(a.attname::text order by a.attname::text)
+              from unnest(c.conkey) k
+              join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k)
+           = array['x','y']
+  loop
+    execute format('alter table %s drop constraint %I', r.tbl, r.nm);
+  end loop;
+
+  for r in
+    select i.relname as nm
+      from pg_index x
+      join pg_class i on i.oid = x.indexrelid
+     where x.indrelid in ('public.territories'::regclass, 'public.map_terrain'::regclass, 'public.hex_resources'::regclass)
+       and x.indisunique and not x.indisprimary and x.indnatts = 2
+       and (select array_agg(a.attname::text order by a.attname::text)
+              from unnest(x.indkey) k
+              join pg_attribute a on a.attrelid = x.indrelid and a.attnum = k)
+           = array['x','y']
+       and not exists (select 1 from pg_constraint c where c.conindid = x.indexrelid)
+  loop
+    execute format('drop index if exists public.%I', r.nm);
+  end loop;
+end $$;
+
 -- ── Привязываем общую карту к существующим комнатам ──
 -- Старая карта была одна на всех. Чтобы ничего не потерять,
 -- копируем её в каждую комнату, где ещё нет своей карты.
@@ -150,7 +199,7 @@ begin
       join pg_namespace n on n.oid = t.relnamespace
      where n.nspname = 'public' and t.relname = 'territories'
        and c.contype = 'u'
-       and (select array_agg(a.attname order by a.attname)
+       and (select array_agg(a.attname::text order by a.attname::text)
               from unnest(c.conkey) k
               join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k)
            = array['x','y']
@@ -169,7 +218,7 @@ begin
      where n.nspname = 'public' and t.relname = 'territories'
        and x.indisunique and not x.indisprimary
        and x.indnatts = 2
-       and (select array_agg(a.attname order by a.attname)
+       and (select array_agg(a.attname::text order by a.attname::text)
               from unnest(x.indkey) k
               join pg_attribute a on a.attrelid = x.indrelid and a.attnum = k)
            = array['x','y']
@@ -189,7 +238,7 @@ begin
      where n.nspname = 'public' and t.relname in ('map_terrain','hex_resources')
        and x.indisunique and not x.indisprimary
        and x.indnatts = 2
-       and (select array_agg(a.attname order by a.attname)
+       and (select array_agg(a.attname::text order by a.attname::text)
               from unnest(x.indkey) k
               join pg_attribute a on a.attrelid = x.indrelid and a.attnum = k)
            = array['x','y']
@@ -536,7 +585,7 @@ select 'глобальные уникальные (x,y)',
   join pg_class t on t.oid = x.indrelid
  where t.relname in ('territories','map_terrain','hex_resources')
    and x.indisunique and x.indnatts = 2
-   and (select array_agg(a.attname order by a.attname)
+   and (select array_agg(a.attname::text order by a.attname::text)
           from unnest(x.indkey) k join pg_attribute a on a.attrelid=x.indrelid and a.attnum=k)
        = array['x','y']
 union all

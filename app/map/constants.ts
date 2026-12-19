@@ -31,13 +31,13 @@ export const BUILDING_TYPES = [
   // ── ПРОМЫШЛЕННОСТЬ ──
   { id: 'factory',             icon: '🏭', label: 'Завод деталей',      produces: 'details',    produceAmount: 3,     costMoney: 2000,  costBricks: 400,  costSteel: 0,    costEnergy: 150,  income_bonus: 10 },
   { id: 'small_business',      icon: '💵', label: 'Малый бизнес',       produces: 'tax',        produceAmount: 40,    costMoney: 1500,  costBricks: 250,  costSteel: 0,    costEnergy: 0,    income_bonus: 15 },
-  { id: 'power_plant',         icon: '⚡', label: 'Электростанция',     produces: 'energy',     produceAmount: 50,    costMoney: 2500,  costBricks: 400,  costSteel: 500,  costEnergy: 0,    income_bonus: 5  },
+  { id: 'power_plant',         icon: '⚡', label: 'Электростанция',     produces: 'energy',     produceAmount: 60,    costMoney: 2500,  costBricks: 400,  costSteel: 500,  costEnergy: 0,    income_bonus: 5  },
   { id: 'concrete_mine',       icon: '⛰️', label: 'Шахта бетона',       produces: 'bricks',     produceAmount: 70,    costMoney: 1800,  costBricks: 0,    costSteel: 400,  costEnergy: 0,    income_bonus: 5  },
   { id: 'steel_factory',       icon: '🔩', label: 'Металлург. завод',   produces: 'steel',      produceAmount: 45,    costMoney: 3000,  costBricks: 800,  costSteel: 0,    costEnergy: 400,  income_bonus: 8  },
-  { id: 'steel_smelter',       icon: '🔥', label: 'Плавильня стали',    produces: 'steel',      produceAmount: 45,    costMoney: 3000,  costBricks: 500,  costSteel: 0,    costEnergy: 500,  income_bonus: 8  },
-  { id: 'logging_camp',        icon: '🌲', label: 'Лесозагот. лагерь', produces: 'bricks',     produceAmount: 50,    costMoney: 2500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
-  { id: 'steel_smelter_money', icon: '🏗️', label: 'Плавильня ($$)',    produces: 'steel',      produceAmount: 60,    costMoney: 2500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
-  { id: 'solar_plant',         icon: '☀️', label: 'Солнечная станция',  produces: 'energy',     produceAmount: 80,    costMoney: 2500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
+  { id: 'steel_smelter',       icon: '🔥', label: 'Плавильня стали',    produces: 'steel',      produceAmount: 70,    costMoney: 5000,  costBricks: 300,  costSteel: 0,    costEnergy: 800,  income_bonus: 8  },
+  { id: 'logging_camp',        icon: '🌲', label: 'Лесозагот. лагерь', produces: 'bricks',     produceAmount: 35,    costMoney: 1500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
+  { id: 'steel_smelter_money', icon: '🏗️', label: 'Плавильня ($$)',    produces: 'steel',      produceAmount: 30,    costMoney: 2500,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
+  { id: 'solar_plant',         icon: '☀️', label: 'Солнечная станция',  produces: 'energy',     produceAmount: 80,    costMoney: 6000,  costBricks: 0,    costSteel: 0,    costEnergy: 0,    income_bonus: 0  },
 
   // ── ВОЕННАЯ ПРОМ. ──
   { id: 'military_factory',    icon: '⚔️', label: 'Военный завод',     produces: 'bombs',      produceAmount: 2,     costMoney: 3500,  costBricks: 0,    costSteel: 600,  costEnergy: 250,  income_bonus: 5  },
@@ -47,16 +47,19 @@ export const BUILDING_TYPES = [
     id: 'strategic_factory',
     icon: '🏭',
     label: 'Стратег. завод',
-    produces: 'tanks',        // производит и танки
+    produces: 'tanks',          // производит и танки
     produceAmount: 0.4,
+    alsoProduces: 'katyushas',   // C-02: катюши — заряды для ракетного залпа
+    alsoProduceAmount: 0.25,    // 0.25 катюши за тик за уровень завода (сервер)
     costMoney: 6000,
     costBricks: 800,
     costSteel: 1000,
     costEnergy: 500,
     income_bonus: 0,
-    // Катюши сервер не производит (AUDIT_TODO C-02) — поэтому здесь только танки
+    // C-02: катюши производит сервер (run_economy_tick); залп fire_rocket = 2 катюши + 1 ракета
   },
-  // Старый tank_factory — оставляем для совместимости, скрываем из UI (нет в categories)
+  // C-01: tank_factory — дубль strategic_factory. Живые постройки перенесены миграцией
+  // (supabase-c-complete.sql), строительство этого типа сервером больше не принимается.
   { id: 'tank_factory',        icon: '🛡️', label: 'Завод танков (уст.)', produces: 'tanks',     produceAmount: 0.4,  costMoney: 6000,  costBricks: 800,  costSteel: 1000, costEnergy: 500,  income_bonus: 0  },
   { id: 'fortification',       icon: '🧱', label: 'Укрепление',         produces: null,         produceAmount: 0,    costMoney: 4000,  costBricks: 600,  costSteel: 600,  costEnergy: 200,  income_bonus: 0  },
   { id: 'strategic_point',     icon: '🔺', label: 'Стратег. узел',     produces: null,         produceAmount: 0,    costMoney: 4000,  costBricks: 400,  costSteel: 400,  costEnergy: 200,  income_bonus: 25 },
@@ -120,6 +123,29 @@ export const SERVER_BALANCE = {
   POP_PER_STABLE_HEX: 0.05,
   /** содержание армии за тик на единицу */
   UPKEEP: { soldiers: 0.5, tanks: 15, rockets: 40, planes: 25 },
+  /** C-02: катюши — заряды для ракетного залпа (сервер: run_economy_tick / fire_rocket) */
+  KATYUSHA: {
+    perFactoryLevel: 0.25,     // производится за тик за уровень strategic_factory
+    salvoKatyushas: 2,         // зарядов на один залп
+    salvoRockets: 1,           // ракет на один залп
+    range: 6,                  // макс. дальность залпа (гексов)
+    blastRadius: 2,            // радиус поражения (гексов)
+    interceptChance: 0.6,      // шанс перехвата ПВО без авиации
+    interceptWithPlanes: 0.3,  // шанс перехвата ПВО при подавлении своей авиацией
+  },
+  /** C-04: потолок юнитов = base + perBuilding × (профильные здания) */
+  UNIT_CAPS: {
+    soldiers:  { base: 15, perBuilding: 10, building: 'barracks' },
+    tanks:     { base: 3,  perBuilding: 2,  building: 'strategic_factory' },
+    planes:    { base: 2,  perBuilding: 2,  building: 'airbase' },
+    rockets:   { base: 10, perBuilding: 5,  building: 'rocket_launcher' },
+    bombs:     { base: 20, perBuilding: 10, building: 'military_factory' },
+    katyushas: { base: 20, perBuilding: 10, building: 'strategic_factory' },
+  },
+  /** C-05: цена гекса = base × (1 + growthPerHex × (занято гексов − 1)) */
+  HEX_PRICE: { base: 500, growthPerHex: 0.25 },
+  /** C-09: длительность раунда с момента старта (сек) */
+  ROUND_SECONDS: 600,
 }
 
 /** Множитель добычи гекса от стабильности (как в тике). */

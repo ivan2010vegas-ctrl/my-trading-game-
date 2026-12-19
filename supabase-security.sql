@@ -1,3 +1,17 @@
+-- ⛔ B-02: ЗАЩИТА ОТ ПОВТОРНОГО ЗАПУСКА УСТАРЕВШЕГО СКРИПТА
+-- Этот файл переопределяет функции/политики более поздних миграций и после
+-- supabase-b-complete.sql ОТКАТИЛ БЫ защиту БД. Поэтому он отказывается запускаться.
+-- Актуальный порядок установки — в файле SQL-ПОРЯДОК.md.
+do $guard$
+begin
+  if to_regclass('public.nexus_migrations') is not null then
+    if exists (select 1 from public.nexus_migrations where name = 'b-complete') then
+      raise exception 'ФАЙЛ УСТАРЕЛ: база уже обновлена до supabase-b-complete.sql. Повторный запуск откатил бы защиту. См. SQL-ПОРЯДОК.md'
+        using errcode = 'P0001';
+    end if;
+  end if;
+end
+$guard$;
 -- ============================================================
 --  NEXUS — БЕЗОПАСНОСТЬ: Supabase Auth + RLS + права на функции
 --

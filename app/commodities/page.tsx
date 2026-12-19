@@ -3,12 +3,11 @@
 // Раньше этот файл был страницей одного товара и требовал id из адреса,
 // поэтому при заходе на /commodities сразу показывал «Товар не найден».
 import { useEffect, useState, useCallback } from 'react'
-import { createClient } from '@supabase/supabase-js'
 import Link from 'next/link'
 import { COMMODITIES, COMMODITY_CATEGORIES, formatPrice } from '@/lib/commodities'
 import { loadWallet } from '@/lib/wallet'
-
-const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL!, process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!)
+// E-01: единый клиент Supabase (см. lib/supabase.ts)
+import { supabase as sb } from '@/lib/supabase'
 
 interface PriceRow {
   commodity_id: string
