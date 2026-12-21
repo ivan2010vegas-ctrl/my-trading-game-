@@ -7,6 +7,7 @@ import EventLog from '../components/EventLog'
 import { notify, toast, confirmDialog } from '../components/Notifications'
 import { ensureAuth } from '@/lib/auth'
 import { TankIcon } from './components/TankIcon'
+import { ForestDecor, MountainDecor, CapitalFlag, FactorySmoke, SMOKE_BUILDINGS } from './components/HexDecor'
 import { CityBuildings } from './components/CityBuildings'
 import { CityRoads } from './components/CityRoads'
 import { ExplosionEffect } from './components/ExplosionEffect'
@@ -70,6 +71,12 @@ const sfx = {
   launch:  () => { playSound(220, 0.3, 'sawtooth', 0.15); setTimeout(() => playSound(440, 0.2, 'sine', 0.1), 200) },
   explosion: () => playExplosion(),
   cannon:  () => { playSound(300, 0.2, 'sawtooth', 0.2); setTimeout(() => playSound(200, 0.3, 'triangle', 0.15), 50) },
+  // E-30: фанфары победы — короткая восходящая последовательность
+  victory: () => {
+    const notes = [523, 659, 784, 1047]
+    notes.forEach((f, i) => setTimeout(() => playSound(f, 0.22, 'triangle', 0.16), i * 160))
+    setTimeout(() => playSound(1319, 0.5, 'sine', 0.14), 680)
+  },
 }
 
 
@@ -209,6 +216,8 @@ export default function MapPage() {
   // Состояние текущей игровой сессии (для обработки завершения игры — A-18)
   const [gameSession, setGameSession]   = useState<any>(null)
   const [dismissedFinishModal, setDismissedFinishModal] = useState(false)
+  // E-30: фанфары звучат один раз на партию
+  const victoryPlayedRef = useRef<string | null>(null)
   const [realAdmin, setRealAdmin]       = useState(false)
 
   // Состояния для истории событий
@@ -1844,7 +1853,14 @@ export default function MapPage() {
                       В будущем пригодится для рек и микро-рельефа. */}
                   <MicroHexGrid cx={x} cy={y} stroke="rgba(255,255,255,0.09)" strokeWidth={0.5} />
                   
+                  {/* E-30: рельеф читается сразу — лес это лес, горы это горы */}
+                  {!terr&&terrainType==='forest'&&<ForestDecor x={x} y={y} seed={seed}/>}
+                  {!terr&&terrainType==='mountain'&&<MountainDecor x={x} y={y} seed={seed}/>}
+
                   {showCity&&<CityBuildings x={x} y={y-5} seed={seed} count={cityCount}/>}
+
+                  {terr?.has_capital&&<CapitalFlag x={x} y={y} color={pl?.color||'#a1a1aa'}/>}
+                  {bs.some(b=>SMOKE_BUILDINGS.includes(b.building_type))&&<FactorySmoke x={x} y={y} seed={seed}/>}
                   
                   {hasFort&&(
                     <g style={{pointerEvents:'none',userSelect:'none'}}>
@@ -2071,6 +2087,10 @@ export default function MapPage() {
       {gameSession?.status === 'finished' && !dismissedFinishModal && (() => {
         const winner = gameSession.winner_id ? players.find(p => p.id === gameSession.winner_id) : null
         const isWinner = Boolean(winner && myGP && winner.id === myGP.id)
+        if (soundOn && victoryPlayedRef.current !== gameSession.id) {
+          victoryPlayedRef.current = gameSession.id
+          sfx.victory()
+        }
         return (
           <div className="fixed inset-0 bg-black/85 backdrop-blur-md flex items-center justify-center z-[500] p-4 nexus-backdrop">
             <div className="bg-gradient-to-b from-[#1a1f2a] to-[#0f1219] border border-yellow-500/40 rounded-3xl p-8 max-w-lg w-full shadow-2xl nexus-fade-up text-center">

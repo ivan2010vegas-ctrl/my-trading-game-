@@ -1,21 +1,151 @@
 -- ============================================================
---  NEXUS — ДЛИТЕЛЬНОСТЬ МАТЧА (E-25)
+--  NEXUS — ДЛИТЕЛЬНОСТЬ МАТЧА И УСЛОВИЯ ПОБЕДЫ (E-25, E-29)
 --
---  Раньше раунд был ЖЁСТКО 600 секунд (10 минут) и это было зашито в
---  run_economy_tick. Теперь длительность задаёт хост при создании комнаты:
---  game_sessions.round_seconds + параметр p_round_minutes (5..180 минут,
---  по умолчанию 60). Тик завершает партию ровно по этому времени.
+--  E-25: раунд больше не жёстко 600 секунд. Длительность задаёт хост
+--  (game_sessions.round_seconds, p_round_minutes 5..180, по умолчанию 60;
+--  в интерфейсе по умолчанию 30 минут), тик завершает партию по времени.
 --
---  Рекомендация в интерфейсе: 30–60 минут (игра рассчитана на часы/дни,
---  за 10 минут армия и промышленность просто не успевали появиться).
+--  E-29: вторая цель — уничтожить всех. Если земли остались только у одного
+--  игрока, он побеждает досрочно (проверка после каждого тика и хода ботов).
 --
 --  ЗАПУСК: Supabase → SQL Editor → Run. Идемпотентно.
 -- ============================================================
 
 alter table public.game_sessions add column if not exists round_seconds int not null default 3600;
 
--- расширяем create_game_room (6 → 7 параметров)
+-- ── E-34: ПАРОЛЬ КОМНАТЫ БОЛЬШЕ НЕ В ОТКРЫТОЙ ТАБЛИЦЕ ──────
+-- Раньше bcrypt-хэш лежал в game_sessions.join_password_hash, а клиенты
+-- читают комнаты через select('*') — значит хэш видел любой желающий
+-- (и мог перебирать пароль офлайн). Теперь хэш в отдельной закрытой
+-- таблице room_secrets: клиенту не выдано ни чтения, ни записи.
+create table if not exists public.room_secrets (
+  session_id uuid primary key references public.game_sessions(id) on delete cascade,
+  pass_hash  text not null,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.room_secrets enable row level security;
+revoke all on public.room_secrets from anon, authenticated;
+
+-- переносим уже созданные пароли и чистим открытую колонку
+insert into public.room_secrets (session_id, pass_hash)
+select id, join_password_hash
+  from public.game_sessions
+ where join_password_hash is not null
+on conflict (session_id) do update set pass_hash = excluded.pass_hash, updated_at = now();
+
+update public.game_sessions set join_password_hash = null where join_password_hash is not null;
+
+
+
 drop function if exists public.create_game_room(text, text, text, boolean, text, int);
+
+create or replace function public.create_game_room(
+  p_name        text,
+  p_color       text    default '#ef4444',
+  p_gov         text    default 'republic',
+  p_private     boolean default false,
+  p_password    text    default null,
+  p_max_players int     default 4,
+  p_round_minutes int   default 60
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_uid   uuid := auth.uid();
+  v_chars constant text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  v_code  text;
+  v_sess  public.game_sessions;
+  v_pl    public.players;
+  v_try   int := 0;
+  i       int;
+  v_color text;
+  v_max   int;
+  v_hash  text;
+  v_round int;
+begin
+  if v_uid is null then
+    raise exception 'Требуется вход в аккаунт' using errcode = '42501';
+  end if;
+  if nullif(trim(p_name), '') is null then
+    return jsonb_build_object('ok', false, 'reason', 'empty_name');
+  end if;
+
+  -- E-23: цвет принимаем только в формате #rgb/#rrggbb (иначе дефолт)
+  v_color := lower(trim(coalesce(p_color, '')));
+  if v_color !~ '^#[0-9a-f]{6}' and v_color !~ '^#[0-9a-f]{3}' then
+    v_color := '#ef4444';
+  end if;
+
+  -- E-23: игроков в комнате 2..4
+  v_max := least(4, greatest(2, coalesce(p_max_players, 4)));
+
+  -- E-25: длительность матча 5..180 минут (по умолчанию 60)
+  v_round := least(180, greatest(5, coalesce(p_round_minutes, 60))) * 60;
+
+  -- E-23: закрытая комната требует пароль (минимум 4 символа), хэш — bcrypt
+  if coalesce(p_private, false) then
+    if length(coalesce(p_password, '')) < 4 then
+      return jsonb_build_object('ok', false, 'reason', 'bad_password');
+    end if;
+    v_hash := extensions.crypt(p_password, extensions.gen_salt('bf'));
+  end if;
+
+  perform set_config('nexus.trusted', 'on', true);
+
+  loop
+    v_try := v_try + 1;
+    v_code := '';
+    for i in 1..6 loop
+      v_code := v_code || substr(v_chars, 1 + floor(random() * length(v_chars))::int, 1);
+    end loop;
+    begin
+      insert into public.game_sessions (code, status, is_private, max_players, round_seconds)
+      values (v_code, 'lobby', coalesce(p_private, false), v_max, v_round)
+      returning * into v_sess;
+      exit;
+    exception when unique_violation then
+      if v_try >= 10 then raise; end if;
+    end;
+  end loop;
+
+  -- E-34: хэш пароля — только в закрытую room_secrets
+  if v_hash is not null then
+    insert into public.room_secrets (session_id, pass_hash)
+    values (v_sess.id, v_hash)
+    on conflict (session_id) do update
+      set pass_hash = excluded.pass_hash, updated_at = now();
+  end if;
+
+  insert into public.players (
+    name, color, government_type, game_session_id, owner_user_id,
+    is_active, money, bricks_reserve, steel_reserve, energy_reserve,
+    population, stability, avatar, is_admin
+  ) values (
+    left(trim(p_name), 20),
+    v_color,
+    coalesce(nullif(trim(p_gov), ''), 'republic'),
+    v_sess.id, v_uid,
+    true, 15000, 800, 600, 600,
+    10, 100, '🏛️', false
+  )
+  returning * into v_pl;
+
+  update public.game_sessions
+     set host_id = v_pl.id
+   where id = v_sess.id
+  returning * into v_sess;
+
+  return jsonb_build_object(
+    'ok', true,
+    'session', to_jsonb(v_sess),
+    'player',  to_jsonb(v_pl)
+  );
+end;
+$$;
 
 create or replace function public.run_economy_tick(p_session uuid)
 returns jsonb
@@ -429,102 +559,115 @@ begin
 end;
 $$;
 
-create or replace function public.create_game_room(
-  p_name        text,
-  p_color       text    default '#ef4444',
-  p_gov         text    default 'republic',
-  p_private     boolean default false,
-  p_password    text    default null,
-  p_max_players int     default 4,
-  p_round_minutes int   default 60
-)
+-- ── E-29: ПОБЕДА «ПОСЛЕДНИЙ ВЫЖИВШИЙ» ─────────────────────
+--  Цель игры — либо уничтожить всех (захватить чужие земли), либо к концу
+--  времени иметь самую большую казну. Здесь проверяется первое: если земли
+--  остались только у одного игрока, он побеждает досрочно.
+create or replace function public._check_elimination(p_session uuid)
 returns jsonb
 language plpgsql
 security definer
 set search_path = ''
 as $$
 declare
-  v_uid   uuid := auth.uid();
-  v_chars constant text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  v_code  text;
-  v_sess  public.game_sessions;
-  v_pl    public.players;
-  v_try   int := 0;
-  i       int;
-  v_color text;
-  v_max   int;
-  v_hash  text;
-  v_round int;
+  v_total  int;
+  v_alive  int;
+  v_winner uuid;
+  v_winner_terr int;
+  v_started timestamptz;
+  n record;
 begin
-  if v_uid is null then
-    raise exception 'Требуется вход в аккаунт' using errcode = '42501';
-  end if;
-  if nullif(trim(p_name), '') is null then
-    return jsonb_build_object('ok', false, 'reason', 'empty_name');
+  select count(*) into v_total from public.players where game_session_id = p_session;
+  if v_total < 2 then
+    return jsonb_build_object('finished', false);
   end if;
 
-  -- E-23: цвет принимаем только в формате #rgb/#rrggbb (иначе дефолт)
-  v_color := lower(trim(coalesce(p_color, '')));
-  if v_color !~ '^#[0-9a-f]{6}' and v_color !~ '^#[0-9a-f]{3}' then
-    v_color := '#ef4444';
+  select count(*) into v_alive
+    from public.players p
+   where p.game_session_id = p_session
+     and exists (select 1 from public.territories t where t.owner_id = p.id);
+
+  if v_alive <> 1 then
+    return jsonb_build_object('finished', false);
   end if;
 
-  -- E-23: игроков в комнате 2..4
-  v_max := least(4, greatest(2, coalesce(p_max_players, 4)));
+  select p.id into v_winner
+    from public.players p
+   where p.game_session_id = p_session
+     and exists (select 1 from public.territories t where t.owner_id = p.id)
+   limit 1;
 
-  -- E-25: длительность матча 5..180 минут (по умолчанию 60)
-  v_round := least(180, greatest(5, coalesce(p_round_minutes, 60))) * 60;
-
-  -- E-23: закрытая комната требует пароль (минимум 4 символа), хэш — bcrypt
-  if coalesce(p_private, false) then
-    if length(coalesce(p_password, '')) < 4 then
-      return jsonb_build_object('ok', false, 'reason', 'bad_password');
-    end if;
-    v_hash := extensions.crypt(p_password, extensions.gen_salt('bf'));
+  -- E-29: НЕ заканчиваем игру на старте. Иначе выходило так: бот за первый тик
+  -- основал столицу, человек ещё не успел — и партия тут же завершалась
+  -- «победой по землям». Считаем победой реальный захват: у победителя должно
+  -- быть хотя бы 2 гекса (столица + отнятая земля), либо с начала матча
+  -- прошло 3 минуты (тогда «пустые» игроки считаются выбывшими).
+  select count(*) into v_winner_terr from public.territories where owner_id = v_winner;
+  select started_at into v_started from public.game_sessions where id = p_session;
+  if v_winner_terr < 2
+     and coalesce(v_started, now()) + interval '180 seconds' > now() then
+    return jsonb_build_object('finished', false, 'reason', 'grace');
   end if;
-
-  perform set_config('nexus.trusted', 'on', true);
-
-  loop
-    v_try := v_try + 1;
-    v_code := '';
-    for i in 1..6 loop
-      v_code := v_code || substr(v_chars, 1 + floor(random() * length(v_chars))::int, 1);
-    end loop;
-    begin
-      insert into public.game_sessions (code, status, is_private, join_password_hash, max_players, round_seconds)
-      values (v_code, 'lobby', coalesce(p_private, false), v_hash, v_max, v_round)
-      returning * into v_sess;
-      exit;
-    exception when unique_violation then
-      if v_try >= 10 then raise; end if;
-    end;
-  end loop;
-
-  insert into public.players (
-    name, color, government_type, game_session_id, owner_user_id,
-    is_active, money, bricks_reserve, steel_reserve, energy_reserve,
-    population, stability, avatar, is_admin
-  ) values (
-    left(trim(p_name), 20),
-    v_color,
-    coalesce(nullif(trim(p_gov), ''), 'republic'),
-    v_sess.id, v_uid,
-    true, 15000, 800, 600, 600,
-    10, 100, '🏛️', false
-  )
-  returning * into v_pl;
 
   update public.game_sessions
-     set host_id = v_pl.id
-   where id = v_sess.id
-  returning * into v_sess;
+     set status = 'finished', winner_id = v_winner, ends_at = now()
+   where id = p_session and status = 'active';
 
-  return jsonb_build_object(
-    'ok', true,
-    'session', to_jsonb(v_sess),
-    'player',  to_jsonb(v_pl)
-  );
+  if found then
+    for n in select id from public.players where game_session_id = p_session loop
+      insert into public.notifications (player_id, notification_type, title, message, priority)
+      values (n.id, 'game_end', '🏁 ИГРА ЗАВЕРШЕНА',
+              'Противник потерял все земли — победитель определён', 'high');
+    end loop;
+  end if;
+
+  return jsonb_build_object('finished', true, 'reason', 'last_standing', 'winner', v_winner);
+end;
+$$;
+
+revoke execute on function public._check_elimination(uuid) from public, anon, authenticated;
+
+create or replace function public.run_my_economy_tick(p_session_id uuid default null)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_sid uuid;
+  v_res jsonb;
+begin
+  if auth.uid() is null then
+    return jsonb_build_object('ok', false, 'reason', 'not_authenticated');
+  end if;
+
+  if p_session_id is not null then
+    if not exists (
+      select 1 from public.players
+       where game_session_id = p_session_id
+         and owner_user_id = auth.uid()
+    ) then
+      return jsonb_build_object('ok', false, 'reason', 'not_member');
+    end if;
+    v_sid := p_session_id;
+  else
+    v_sid := public.current_session_id();
+  end if;
+
+  if v_sid is null then
+    return jsonb_build_object('ok', false, 'reason', 'no_session');
+  end if;
+
+  v_res := public.run_economy_tick(v_sid);
+
+  -- E-22: боты ходят ровно раз в тик, вместе с начислением ресурсов.
+  if coalesce((v_res->>'ok')::boolean, false) then
+    v_res := v_res || jsonb_build_object('bots', public.bot_think(v_sid));
+    -- E-29: победа «последний выживший» — если у всех, кроме одного, нет земель
+    v_res := v_res || public._check_elimination(v_sid);
+  end if;
+
+  return v_res;
 end;
 $$;
 
@@ -550,22 +693,158 @@ as $$
     ) x;
 $$;
 
-revoke execute on function public.lobby_rooms() from public, anon;
-grant  execute on function public.lobby_rooms() to authenticated;
 
+
+create or replace function public.join_game_room(
+  p_code     text,
+  p_name     text,
+  p_color    text default '#ef4444',
+  p_gov      text default 'republic',
+  p_password text default null
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_uid   uuid := auth.uid();
+  v_code  text := upper(trim(coalesce(p_code, '')));
+  v_name  text := left(trim(coalesce(p_name, '')), 20);
+  v_sess  public.game_sessions;
+  v_pl    public.players;
+  v_cnt   int;
+  v_color text;
+  v_hash  text;
+begin
+  if v_uid is null then
+    raise exception 'Требуется вход в аккаунт' using errcode = '42501';
+  end if;
+  if v_code = '' then
+    return jsonb_build_object('ok', false, 'reason', 'empty_code');
+  end if;
+  if v_name = '' then
+    return jsonb_build_object('ok', false, 'reason', 'empty_name');
+  end if;
+
+  v_color := lower(trim(coalesce(p_color, '')));
+  if v_color !~ '^#[0-9a-f]{6}' and v_color !~ '^#[0-9a-f]{3}' then
+    v_color := '#ef4444';
+  end if;
+
+  select * into v_sess
+    from public.game_sessions
+   where code = v_code
+     for update;
+
+  if not found then
+    return jsonb_build_object('ok', false, 'reason', 'not_found');
+  end if;
+
+  -- E-23 / E-34: закрытая комната — только по паролю, хэш берём из закрытой таблицы
+  if coalesce(v_sess.is_private, false) then
+    select pass_hash into v_hash from public.room_secrets where session_id = v_sess.id;
+    if v_hash is null or extensions.crypt(coalesce(p_password, ''), v_hash) <> v_hash then
+      return jsonb_build_object('ok', false, 'reason', 'bad_password');
+    end if;
+  end if;
+
+  perform set_config('nexus.trusted', 'on', true);
+
+  -- 1. «Найти или создать»: если у этого аккаунта УЖЕ есть игрок в этой комнате — возвращаем его!
+  select * into v_pl
+    from public.players
+   where game_session_id = v_sess.id
+     and owner_user_id   = v_uid
+   limit 1;
+
+  if found then
+    return jsonb_build_object(
+      'ok', true,
+      'rejoined', true,
+      'session', to_jsonb(v_sess),
+      'player',  to_jsonb(v_pl)
+    );
+  end if;
+
+  -- 2. Если есть бесхозный игрок с таким же именем (старое сохранение) — привязываем его
+  update public.players
+     set owner_user_id = v_uid
+   where id = (
+     select id from public.players
+      where game_session_id = v_sess.id
+        and owner_user_id is null
+        and lower(trim(name)) = lower(v_name)
+      limit 1
+   )
+  returning * into v_pl;
+
+  if found then
+    return jsonb_build_object(
+      'ok', true,
+      'rejoined', true,
+      'session', to_jsonb(v_sess),
+      'player',  to_jsonb(v_pl)
+    );
+  end if;
+
+  -- 3. Создание нового участника: проверяем статус и лимит комнаты
+  if v_sess.status = 'finished' then
+    return jsonb_build_object('ok', false, 'reason', 'finished');
+  end if;
+
+  select count(*) into v_cnt from public.players where game_session_id = v_sess.id;
+  if v_cnt >= coalesce(v_sess.max_players, 4) then
+    return jsonb_build_object('ok', false, 'reason', 'room_full');
+  end if;
+
+  insert into public.players (
+    name, color, government_type, game_session_id, owner_user_id,
+    is_active, money, bricks_reserve, steel_reserve, energy_reserve,
+    population, stability, avatar, is_admin
+  ) values (
+    v_name,
+    v_color,
+    coalesce(nullif(trim(p_gov), ''), 'republic'),
+    v_sess.id, v_uid,
+    true, 15000, 800, 600, 600,
+    10, 100, '🏛️', false
+  )
+  returning * into v_pl;
+
+  if v_sess.host_id is null then
+    update public.game_sessions set host_id = v_pl.id where id = v_sess.id returning * into v_sess;
+  end if;
+
+  return jsonb_build_object(
+    'ok', true,
+    'rejoined', false,
+    'session', to_jsonb(v_sess),
+    'player',  to_jsonb(v_pl)
+  );
+end;
+$$;
 
 revoke execute on function public.create_game_room(text, text, text, boolean, text, int, int) from public, anon;
+revoke execute on function public.join_game_room(text, text, text, text, text) from public, anon;
+grant  execute on function public.join_game_room(text, text, text, text, text) to authenticated;
 grant  execute on function public.create_game_room(text, text, text, boolean, text, int, int) to authenticated;
+revoke execute on function public.run_my_economy_tick(uuid) from public, anon;
+grant  execute on function public.run_my_economy_tick(uuid) to authenticated;
 
 notify pgrst, 'reload schema';
 
 select
   (select count(*) from information_schema.columns
     where table_schema = 'public' and table_name = 'game_sessions'
-      and column_name = 'round_seconds')                                      as "колонка round_seconds (нужно 1)",
+      and column_name = 'round_seconds')                       as "round_seconds (нужно 1)",
   (select count(*) from pg_proc
     where pronamespace = 'public'::regnamespace and proname = 'run_economy_tick'
-      and prosrc like '%round_seconds%')                                      as "тик учитывает длительность (нужно 1)",
+      and prosrc like '%round_seconds%')                       as "тик по времени комнаты (нужно 1)",
+  (select count(*) from information_schema.tables
+    where table_schema = 'public' and table_name = 'room_secrets')       as "закрытые пароли комнат (нужно 1)",
   (select count(*) from pg_proc
-    where pronamespace = 'public'::regnamespace and proname = 'create_game_room'
-      and pronargs = 7)                                                       as "create_game_room 7 параметров (нужно 1)";
+    where pronamespace = 'public'::regnamespace and proname = '_check_elimination') as "победа по землям (нужно 1)",
+  (select count(*) from pg_proc
+    where pronamespace = 'public'::regnamespace and proname = 'run_my_economy_tick'
+      and prosrc like '%_check_elimination%')                  as "проверка после тика (нужно 1)";

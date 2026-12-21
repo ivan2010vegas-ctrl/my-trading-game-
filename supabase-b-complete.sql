@@ -1,3 +1,21 @@
+-- ⛔ E-32: защита от отката точечных исправлений.
+-- Если в базе уже применены боты (bot_think) или настраиваемая длительность
+-- матча (round_seconds), повторный запуск этого файла вернул бы старые версии
+-- функций и молча отключил эти возможности.
+do $stale$
+begin
+  if to_regprocedure('public.bot_think(uuid)') is not null
+     or exists (
+       select 1 from information_schema.columns
+        where table_schema = 'public' and table_name = 'game_sessions'
+          and column_name = 'round_seconds'
+     ) then
+    raise exception 'ФАЙЛ УСТАРЕЛ: в базе уже применены точечные исправления (боты и/или длительность матча). Повторный запуск откатил бы их. Актуальный порядок — SQL-ПОРЯДОК.md'
+      using errcode = 'P0001';
+  end if;
+end
+$stale$;
+
 -- ============================================================
 --  NEXUS — РАЗДЕЛ B «МИГРАЦИИ И БД» (B-02 … B-14 из AUDIT_TODO.md)
 --

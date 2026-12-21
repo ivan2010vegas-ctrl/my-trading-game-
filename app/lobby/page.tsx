@@ -236,8 +236,17 @@ export default function LobbyPage() {
   const [roomPrivate, setRoomPrivate] = useState(false)
   const [roomPassword, setRoomPassword] = useState('')
   const [maxPlayers, setMaxPlayers] = useState(4)
-  // E-25: длительность матча в минутах (5..180). По умолчанию — час.
-  const [roundMinutes, setRoundMinutes] = useState(60)
+  // E-25: длительность матча в минутах (5..180). По умолчанию 30 минут.
+  const [roundMinutes, setRoundMinutes] = useState(30)
+  // E-27: онбординг показываем один раз на браузер
+  const [showGuide, setShowGuide] = useState(false)
+  useEffect(() => {
+    try { if (localStorage.getItem('nexusGuideSeen') !== '1') setShowGuide(true) } catch { /* приватный режим */ }
+  }, [])
+  const closeGuide = () => {
+    try { localStorage.setItem('nexusGuideSeen', '1') } catch { /* приватный режим */ }
+    setShowGuide(false)
+  }
   const [joinPassword, setJoinPassword] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -668,6 +677,67 @@ const joinRoom = async () => {
     }
   }
 
+  // E-31: быстрый старт — комната на 15 минут, два бота, сразу карта.
+  // Нужен, чтобы человек мог попробовать игру БЕЗ друзей и без ожидания.
+  const [quickBusy, setQuickBusy] = useState(false)
+  const quickGame = async () => {
+    if (quickBusy || loading) return
+    setQuickBusy(true)
+    setError('')
+    try {
+      const uid = authUid || await ensureAuth()
+      if (!uid) { setError(authFailText()); return }
+
+      const name = playerName.trim() || 'Правитель'
+      if (!playerName.trim()) setPlayerName(name)
+
+      const args: any = {
+        p_name: name, p_color: playerColor, p_gov: govType,
+        p_private: false, p_password: null, p_max_players: 4, p_round_minutes: 15,
+      }
+      let created = await callRpc('create_game_room', args)
+      // если миграция длительности ещё не применена — создаём без неё
+      if (created.error && /PGRST202|schema cache|Could not find the function/i.test(created.error.message)) {
+        delete args.p_round_minutes
+        created = await callRpc('create_game_room', args)
+      }
+      if (created.error || !(created.data as any)?.ok) {
+        setError('Не удалось создать комнату: ' + describeDbError(created.error || { message: 'сервер отклонил' }))
+        return
+      }
+      const s = (created.data as any).session
+      const p = (created.data as any).player
+      localStorage.setItem('gameSessionId', s.id)
+      localStorage.setItem('mapPlayerId', p.id)
+      setSession(s)
+      setMyPlayer(p)
+
+      for (let i = 0; i < 2; i++) {
+        const b = await callRpc('add_bot', { p_session_id: s.id })
+        if (b.error) {
+          setScreen('room')
+          setError('Боты пока недоступны (запустите supabase-bots.sql). Комната создана — можно позвать друга по коду.')
+          return
+        }
+        if (!(b.data as any)?.ok) { setScreen('room'); return }
+      }
+
+      const started = await callRpc('start_game_session', { p_session_id: s.id })
+      if (started.error || !(started.data as any)?.ok) {
+        setScreen('room')
+        setError('Не удалось начать игру: ' + ((started.data as any)?.reason || started.error?.message || 'ошибка'))
+        return
+      }
+      navigatedRef.current = true
+      setStarting(true)
+      setTimeout(() => router.push('/map'), 900)
+    } catch (e: any) {
+      setError('Быстрый старт не удался: ' + describeDbError(e))
+    } finally {
+      setQuickBusy(false)
+    }
+  }
+
   // E-05: выход из комнаты — атомарная серверная операция leave_game_room
   // (supabase-e-complete.sql). Раньше клиент делал прямой delete из players:
   // не проверялся результат, из идущей партии можно было «выйти» и сломать её,
@@ -828,6 +898,14 @@ const joinRoom = async () => {
                   🔄 Восстановить моё государство
                 </button>
               )}
+              {/* E-31: быстрый старт — сразу комната с ботами, без ожидания друзей */}
+              <button onClick={quickGame} disabled={quickBusy || loading}
+                className="w-full py-5 rounded-2xl font-black text-xl text-black bg-gradient-to-r from-emerald-400 to-green-500 hover:from-emerald-300 hover:to-green-400 transition-all hover:scale-[1.02] active:scale-[0.99] shadow-lg shadow-emerald-500/20 disabled:opacity-60">
+                {quickBusy ? '⏳ Готовим игру…' : '⚡ Быстрая игра с ботами'}
+                <span className="block text-[10px] font-bold opacity-70 normal-case tracking-normal mt-0.5">
+                  15 минут · 2 бота · сразу на карту
+                </span>
+              </button>
               <button onClick={() => setScreen('create')}
                 className="w-full py-5 rounded-2xl font-black text-xl text-black bg-gradient-to-r from-yellow-500 to-yellow-600 hover:from-yellow-400 hover:to-yellow-500 transition-all hover:scale-[1.02] active:scale-[0.99] shadow-lg shadow-yellow-500/20">
                 🏰 Создать комнату
@@ -966,9 +1044,30 @@ const joinRoom = async () => {
                       </button>
                     ))}
                   </div>
+                  {/* E-28: можно ввести любое время, не только из пресетов */}
+                  <div className="flex items-center gap-2 mt-2">
+                    <input
+                      type="number" min={5} max={180} inputMode="numeric"
+                      value={roundMinutes}
+                      onChange={e => {
+                        const v = Number(e.target.value)
+                        if (Number.isFinite(v)) setRoundMinutes(Math.max(5, Math.min(180, Math.round(v))))
+                      }}
+                      className="w-24 bg-black/40 border border-emerald-700/50 p-2.5 rounded-xl text-white font-black text-center outline-none focus:border-emerald-500"
+                    />
+                    <span className="text-[11px] text-zinc-400 font-bold">минут (5–180)</span>
+                    <div className="ml-auto flex gap-1">
+                      {[15, 45, 90].map(m => (
+                        <button key={m} onClick={() => setRoundMinutes(m)}
+                          className="text-[10px] font-black px-2.5 py-1.5 rounded-lg border border-zinc-700 text-zinc-500 hover:text-emerald-300 hover:border-emerald-600">
+                          {m}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <p className="text-[10px] text-zinc-600 mt-1.5 leading-relaxed">
                     Оптимально <b className="text-zinc-400">30–60 минут</b>: за это время успевают появиться
-                    промышленность, танки и ракеты. Можно и 2 часа — матч идёт, пока не истечёт время.
+                    промышленность, танки и ракеты. Можно и 3 часа — матч идёт, пока не истечёт время.
                   </p>
                 </div>
               </div>
@@ -1117,6 +1216,46 @@ const joinRoom = async () => {
           </div>
         )}
       </div>
+
+      {/* E-27: онбординг при первом заходе — три шага и «где правила» */}
+      {showGuide && (
+        <div className="fixed inset-0 z-[600] bg-black/80 backdrop-blur-md flex items-center justify-center p-4 nexus-backdrop">
+          <div className="bg-[#12161c] border border-yellow-500/40 rounded-3xl p-6 sm:p-8 max-w-md w-full shadow-2xl nexus-fade-up">
+            <p className="text-4xl mb-3 text-center">🗺️</p>
+            <h2 className="text-2xl font-black text-white text-center mb-1">Как играть</h2>
+            <p className="text-xs text-zinc-500 text-center mb-5">Три шага — и вы в игре</p>
+
+            <div className="space-y-3 mb-6">
+              {[
+                ['1', 'Основать государство', 'клик по свободной соте → «Создать гос.» (500 $)'],
+                ['2', 'Построить казарму', 'клик по своей соте → «Построить». Здания дают добычу и стабильность'],
+                ['3', 'Расширяться', 'с солдатом и деньгами клик по соте рядом → «Расширить»'],
+              ].map(([n, t, d]) => (
+                <div key={n} className="flex gap-3">
+                  <span className="shrink-0 w-7 h-7 rounded-full bg-yellow-500 text-black font-black text-sm flex items-center justify-center">{n}</span>
+                  <p className="text-sm text-zinc-300"><b className="text-white">{t}</b><br /><span className="text-zinc-500">{d}</span></p>
+                </div>
+              ))}
+            </div>
+
+            <div className="bg-black/40 border border-zinc-800 rounded-2xl p-3 mb-4 text-[11px] text-zinc-400">
+              🏆 Побеждает тот, кто <b className="text-zinc-200">уничтожит всех</b> или к концу матча имеет
+              <b className="text-zinc-200"> больше всех в казне</b>.
+            </div>
+
+            <div className="flex gap-2">
+              <button onClick={closeGuide}
+                className="flex-1 py-3.5 rounded-2xl bg-yellow-500 hover:bg-yellow-400 text-black font-black">
+                Понятно, играем
+              </button>
+              <Link href="/rules" onClick={closeGuide}
+                className="px-4 py-3.5 rounded-2xl border border-zinc-700 text-zinc-300 hover:text-white hover:border-zinc-500 font-bold text-sm">
+                Все правила
+              </Link>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   )
 }
