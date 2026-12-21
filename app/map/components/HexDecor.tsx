@@ -72,20 +72,36 @@ export function MountainDecor({ x, y, seed }: { x: number; y: number; seed: numb
   )
 }
 
-/** Флаг столицы — «здесь мой дом» */
+/**
+ * Флаг столицы — «здесь мой дом».
+ *
+ * ВАЖНО: раньше здесь была анимация `animateTransform type="scale"`, и SVG
+ * масштабирует ОТ НАЧАЛА КООРДИНАТ (0,0) — треугольник уезжал от древка
+ * на несколько процентов карты и выглядел как «летающий треугольник».
+ * Теперь флаг статичный и всегда прикреплён к древку.
+ */
 export function CapitalFlag({ x, y, color }: { x: number; y: number; color: string }) {
+  const px = x - 9           // древко
+  const top = y - 27
+  const bot = y - 8
   return (
     <g style={{ pointerEvents: 'none', userSelect: 'none' }}>
-      <line x1={x - 10} y1={y - 10} x2={x - 10} y2={y - 26} stroke="#a1a1aa" strokeWidth={1.2} />
+      {/* древко и навершие */}
+      <line x1={px} y1={bot} x2={px} y2={top} stroke="#d4d4d8" strokeWidth={1.1} />
+      <circle cx={px} cy={top} r={1.3} fill="#fbbf24" />
+      {/* полотнище: две «волны», привязанные к древку */}
       <path
-        d={`M${x - 10},${y - 26} L${x + 4},${y - 23} L${x - 10},${y - 19} Z`}
+        d={`M${px},${top + 1} L${px + 9},${top + 2.5} L${px + 12},${top + 5} L${px + 9},${top + 7.5} L${px},${top + 8} Z`}
         fill={color}
-        stroke="rgba(0,0,0,0.35)"
-        strokeWidth={0.6}
-      >
-        <animateTransform attributeName="transform" type="scale" values="1 1;0.92 1;1 1"
-          dur="3.2s" repeatCount="indefinite" additive="sum" />
-      </path>
+        stroke="rgba(0,0,0,0.4)"
+        strokeWidth={0.5}
+        opacity={0.95}
+      />
+      {/* лёгкая тень полотнища, чтобы флаг читался на любом цвете гекса */}
+      <path
+        d={`M${px + 1},${top + 4} L${px + 8},${top + 4.6} L${px + 9.5},${top + 5.2} L${px + 8},${top + 7} L${px + 1},${top + 7.4} Z`}
+        fill="rgba(255,255,255,0.18)"
+      />
     </g>
   )
 }
@@ -114,3 +130,51 @@ export const SMOKE_BUILDINGS = [
   'factory', 'steel_factory', 'steel_smelter', 'steel_smelter_money',
   'military_factory', 'power_plant', 'concrete_mine',
 ]
+
+/**
+ * Значок месторождения на свободном гексе.
+ *
+ * Раньше здесь был эмодзи: 🔩 (сталь) на карте читался как «серый танк»,
+ * а 🧱/⚡ вообще не сочетались со стилем карты. Теперь простые фигуры:
+ * штабель кирпичей, слитки стали, молния энергии.
+ */
+export function DepositIcon({ x, y, type }: { x: number; y: number; type: string }) {
+  const g = { pointerEvents: 'none' as const, userSelect: 'none' as const }
+
+  if (type === 'bricks') {
+    // три кирпича в штабеле
+    return (
+      <g style={g} opacity={0.9}>
+        <rect x={x - 9} y={y + 1} width={7} height={3.4} rx={0.6} fill="#b45309" />
+        <rect x={x + 1} y={y + 1} width={7} height={3.4} rx={0.6} fill="#92400e" />
+        <rect x={x - 4} y={y - 3} width={7} height={3.4} rx={0.6} fill="#c2410c" />
+        <rect x={x - 9} y={y + 1} width={7} height={0.8} fill="#f59e0b" opacity={0.55} />
+        <rect x={x + 1} y={y + 1} width={7} height={0.8} fill="#f59e0b" opacity={0.45} />
+      </g>
+    )
+  }
+
+  if (type === 'steel') {
+    // два слитка с бликом
+    return (
+      <g style={g} opacity={0.92}>
+        <polygon points={`${x - 10},${y + 3} ${x + 2},${y + 3} ${x},${y - 1} ${x - 12},${y - 1}`} fill="#64748b" />
+        <polygon points={`${x - 2},${y + 5} ${x + 10},${y + 5} ${x + 8},${y + 1} ${x - 4},${y + 1}`} fill="#94a3b8" />
+        <polygon points={`${x - 9},${y} ${x - 1},${y} ${x - 2},${y - 0.8} ${x - 10},${y - 0.8}`} fill="#e2e8f0" opacity={0.6} />
+      </g>
+    )
+  }
+
+  if (type === 'energy') {
+    // молния
+    return (
+      <g style={g} opacity={0.95}>
+        <polygon points={`${x + 2},${y - 7} ${x - 5},${y + 1} ${x - 1},${y + 1} ${x - 3},${y + 7} ${x + 5},${y - 1} ${x + 1},${y - 1}`}
+          fill="#fbbf24" stroke="#b45309" strokeWidth={0.4} />
+      </g>
+    )
+  }
+
+  // прочие типы — прежний эмодзи оставляем как есть (редкость)
+  return null
+}

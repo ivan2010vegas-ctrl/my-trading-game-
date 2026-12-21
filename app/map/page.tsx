@@ -7,7 +7,7 @@ import EventLog from '../components/EventLog'
 import { notify, toast, confirmDialog } from '../components/Notifications'
 import { ensureAuth } from '@/lib/auth'
 import { TankIcon } from './components/TankIcon'
-import { ForestDecor, MountainDecor, CapitalFlag, FactorySmoke, SMOKE_BUILDINGS } from './components/HexDecor'
+import { ForestDecor, MountainDecor, CapitalFlag, FactorySmoke, DepositIcon, SMOKE_BUILDINGS } from './components/HexDecor'
 import { CityBuildings } from './components/CityBuildings'
 import { CityRoads } from './components/CityRoads'
 import { ExplosionEffect } from './components/ExplosionEffect'
@@ -1870,7 +1870,9 @@ export default function MapPage() {
                       <rect x={x-4}  y={y-11} width={8} height={3} fill="#fbbf24" opacity={0.4}/>
                     </g>
                   )}
-                  {res&&!terr&&<text x={x} y={y+7} textAnchor="middle" fontSize="18" style={{userSelect:'none',pointerEvents:'none'}}>{RESOURCE_ICONS[res.resource_type]||'✨'}</text>}
+                  {res&&!terr&&(['bricks','steel','energy'].includes(res.resource_type)
+                    ? <DepositIcon x={x} y={y} type={res.resource_type}/>
+                    : <text x={x} y={y+7} textAnchor="middle" fontSize="18" style={{userSelect:'none',pointerEvents:'none'}}>{RESOURCE_ICONS[res.resource_type]||'✨'}</text>)}
                   {res&&terr&&<text x={x+13} y={y-12} textAnchor="middle" fontSize="13" style={{userSelect:'none',pointerEvents:'none'}}>{RESOURCE_ICONS[res.resource_type]||'✨'}</text>}
                   {terr?.has_capital&&bs.length===0&&<text x={x} y={y+7} textAnchor="middle" fontSize="16" fill="gold" style={{userSelect:'none',pointerEvents:'none'}}>⭐</text>}
                   {bs.filter(b=>b.building_type!=='fortification').slice(0,3).map((b,bi)=>{
