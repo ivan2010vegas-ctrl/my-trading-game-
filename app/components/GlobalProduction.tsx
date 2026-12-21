@@ -65,6 +65,8 @@ export default function GlobalProduction() {
           } else {
             console.error('run_my_economy_tick error:', error)
           }
+          // E-16: сообщаем карте о сбое, иначе таймер молча замирает на 0:00
+          emitTickEvent({ ok: false, reason: 'rpc_error', nextIn: null, ts: Date.now(), data: { message: error.message } })
         } else if (data) {
           const res = data as any
           const reason: string | undefined = res.reason
@@ -84,6 +86,10 @@ export default function GlobalProduction() {
               try { sessionStorage.setItem('nexusLastTickAt', String(approxLast)) } catch {}
             }
             emitTickEvent({ ok: false, reason: 'too_soon', nextIn, ts: now, data: res })
+          } else {
+            // no_session / not_authenticated / not_member / game_finished / неизвестное:
+            // событие всё равно отправляем — карта покажет причину вместо замершего 0:00
+            emitTickEvent({ ok: false, reason: reason ?? 'unknown', nextIn: null, ts: now, data: res })
           }
         }
       } catch (e) {

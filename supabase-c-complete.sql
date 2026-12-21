@@ -121,6 +121,7 @@ declare
   v_destroyed numeric := 0;
   r record;
   b record;
+  v_next int;                                            -- E-16
 
   v_bricks numeric; v_steel numeric; v_energy numeric;
   v_bombs numeric; v_details numeric; v_tax numeric;
@@ -215,7 +216,12 @@ begin
      and last_tick < v_now - interval '55 seconds';
 
   if not found then
-    return jsonb_build_object('ok', false, 'reason', 'too_soon');
+    -- E-16: сообщаем клиенту, сколько ждать; без next_in таймер замирает на 0:00
+    select greatest(0, ceil(extract(epoch from (last_tick + interval '55 seconds' - v_now))))::int
+      into v_next
+      from public.game_ticks
+     where session_id = p_session;
+    return jsonb_build_object('ok', false, 'reason', 'too_soon', 'next_in', coalesce(v_next, 0));
   end if;
 
   for r in
@@ -404,7 +410,9 @@ begin
     v_pop       := v_pop       * v_gov_pop;
 
     -- C-06: income_bonus завершённых зданий добавляется к налогу
-    select coalesce(sum(case b.building_type
+    -- E-16: алиас «bd», а не «b»: имя «b» занято переменной цикла (b record),
+    -- иначе Postgres падает с 42702 «column reference b.building_type is ambiguous»
+    select coalesce(sum(case bd.building_type
                           when 'factory'           then 10
                           when 'small_business'    then 15
                           when 'power_plant'       then 5
@@ -419,9 +427,9 @@ begin
                           else 0
                         end), 0)
       into v_bonus_tax
-      from public.buildings b
-     where b.owner_id = r.id
-       and coalesce(b.status, 'completed') = 'completed';
+      from public.buildings bd
+     where bd.owner_id = r.id
+       and coalesce(bd.status, 'completed') = 'completed';
 
     -- Налог: × форма правления + империя (C-03) + бонусы зданий (C-06)
     --        + 0.5$ за единицу населения (C-12) + 2$ за самолёт (C-02)

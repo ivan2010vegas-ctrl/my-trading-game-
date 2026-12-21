@@ -23,7 +23,8 @@ html {
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+  /* F-12: не перекрываем шрифт Geist из layout.tsx (раньше system-ui побеждал) */
+  font-family: var(--font-geist-sans), system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
 }
@@ -125,6 +126,13 @@ input[type="number"] { -moz-appearance: textfield; }
 
 /* Выделение в цвет игры */
 ::selection { background: rgba(245,158,11,.3); color: #fff; }
+
+/* F-08: анимация звёзд лобби. Раньше `twinkle` использовалась в разметке,
+   но нигде не была определена — звёзды стояли на месте. */
+@keyframes twinkle {
+  0%, 100% { opacity: .15; transform: scale(.85); }
+  50%      { opacity: .85; transform: scale(1.15); }
+}
 
 /* Уважаем настройку «меньше движения» */
 @media (prefers-reduced-motion: reduce) {

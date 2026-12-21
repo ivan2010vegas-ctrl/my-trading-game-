@@ -364,21 +364,42 @@ export default function FloatingChat() {
     if (!res.ok) sendError(res.text)
   }
 
-  // Функции окна
-  const handleDrag = (e: React.MouseEvent) => {
+  // F-10: окно двигают и на телефоне (pointer-события вместо mouse) и не дают
+  // утащить его за край экрана — раньше мышью можно было «потерять» чат.
+  const clampPos = (p: { x: number; y: number }) => ({
+    x: Math.max(0, Math.min(p.x, Math.max(0, window.innerWidth - 140))),
+    y: Math.max(0, Math.min(p.y, Math.max(0, window.innerHeight - 60))),
+  })
+
+  const handleDrag = (e: React.PointerEvent) => {
     const startX = e.clientX - pos.x; const startY = e.clientY - pos.y
-    const move = (me: MouseEvent) => setPos({ x: me.clientX - startX, y: me.clientY - startY })
-    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up) }
-    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up)
+    const move = (me: PointerEvent) => setPos(clampPos({ x: me.clientX - startX, y: me.clientY - startY }))
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', up)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', up)
   }
 
-  const handleResize = (e: React.MouseEvent) => {
+  const handleResize = (e: React.PointerEvent) => {
     e.stopPropagation()
     const startW = size.w; const startH = size.h
     const startX = e.clientX; const startY = e.clientY
-    const move = (me: MouseEvent) => setSize({ w: Math.max(260, startW + (me.clientX - startX)), h: Math.max(300, startH + (me.clientY - startY)) })
-    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up) }
-    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up)
+    const move = (me: PointerEvent) => setSize({
+      w: Math.min(Math.max(260, startW + (me.clientX - startX)), Math.max(260, window.innerWidth - pos.x - 8)),
+      h: Math.min(Math.max(300, startH + (me.clientY - startY)), Math.max(300, window.innerHeight - pos.y - 8)),
+    })
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', up)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', up)
   }
 
   const left = MAX_LEN - text.length
@@ -389,7 +410,8 @@ export default function FloatingChat() {
         <div className="relative bg-[#0f1216]/95 backdrop-blur-xl border border-white/10 rounded-[28px] shadow-2xl flex flex-col overflow-hidden"
              style={{ width: size.w, height: size.h }}>
 
-          <div onMouseDown={handleDrag} className="p-4 bg-white/5 border-b border-white/5 flex justify-between items-center cursor-move select-none">
+          <div onPointerDown={handleDrag} style={{ touchAction: 'none' }}
+               className="p-4 bg-white/5 border-b border-white/5 flex justify-between items-center cursor-move select-none">
             <div className="flex flex-col gap-1">
               <span className="text-[10px] font-black uppercase tracking-widest text-zinc-400 italic">Королевская связь</span>
               <input type="range" min="0.6" max="1.4" step="0.1" value={zoom} onChange={e => setZoom(parseFloat(e.target.value))}
@@ -445,7 +467,8 @@ export default function FloatingChat() {
           {error && (
             <div className="px-3 pb-2 text-[10px] text-red-400 font-bold">⚠ {error}</div>
           )}
-          <div onMouseDown={handleResize} className="absolute bottom-0 right-0 w-6 h-6 cursor-nwse-resize p-1" />
+                <div onPointerDown={handleResize} style={{ touchAction: 'none' }}
+                     className="absolute bottom-0 right-0 w-6 h-6 cursor-nwse-resize p-1" />
         </div>
       ) : (
         <button onClick={() => setOpen(true)} className="w-16 h-16 bg-yellow-500 text-black rounded-2xl shadow-2xl flex items-center justify-center text-2xl relative group transition-all hover:scale-105 active:scale-95">

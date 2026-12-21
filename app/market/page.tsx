@@ -207,6 +207,8 @@ export default function Home() {
   const [showNotifs, setShowNotifs] = useState(false)
   const [compactView, setCompactView] = useState(false)
   const [showProfile, setShowProfile] = useState(false)
+  // F-09: меню выбора валюты оплаты открывается кликом (на телефоне hover нет)
+  const [curMenuOpen, setCurMenuOpen] = useState(false)
   const [profileAvatar, setProfileAvatar] = useState('🏛️')
   const [profileStatus, setProfileStatus] = useState('')
   const [buyModal, setBuyModal] = useState<any>(null)
@@ -663,7 +665,10 @@ export default function Home() {
         const r = (res as any)?.reason
         toast.error(
           r === 'not_enough_shares' ? 'Недостаточно акций в портфеле!' :
-          r === 'no_liquidity'      ? `Нет покупателя на ${qty} шт. (система готова выкупить до ${(res as any)?.available_mm ?? 0}) — попробуйте меньше или дождитесь покупок других игроков` :
+          // E-18: ликвидность выкупа = сколько эмитент уже продал инвесторам минус выкупленное
+          r === 'no_liquidity'      ? `Эмитент пока не выкупает ${qty} шт. (готов выкупить до ${(res as any)?.available_mm ?? 0}) — продайте меньше или дождитесь новых покупок` :
+          // E-18: выкуп платит эмитент; если у него нет денег — это его проблема, не ваша
+          r === 'issuer_no_funds'   ? 'У эмитента сейчас нет денег на обратный выкуп — попробуйте позже' :
           'Не удалось продать акции'
         )
         return
@@ -912,15 +917,17 @@ export default function Home() {
 
               {/* Выбор активной валюты */}
               <div className="relative group">
-                <button className="flex flex-col items-center px-2 py-1 rounded-lg hover:bg-zinc-800/60 transition-all">
+                {/* F-09: на тач-устройствах hover не работает — меню открывается кликом */}
+                <button onClick={() => setCurMenuOpen(v => !v)} aria-expanded={curMenuOpen}
+                  className="flex flex-col items-center px-2 py-1 rounded-lg hover:bg-zinc-800/60 transition-all">
                   <p className="text-[8px] text-zinc-500 font-bold uppercase">Валюта</p>
                   <p className="text-sm font-mono font-black text-emerald-400">{player.preferred_currency || 'USD'}</p>
                 </button>
-                <div className="hidden group-hover:block absolute right-0 top-full mt-1 bg-[#12161c] border border-zinc-800 rounded-2xl shadow-2xl z-[300] min-w-[150px] overflow-hidden">
+                <div className={`${curMenuOpen ? 'block' : 'hidden'} absolute right-0 top-full mt-1 bg-[#12161c] border border-zinc-800 rounded-2xl shadow-2xl z-[300] min-w-[150px] overflow-hidden`}>
                   <div className="p-2 space-y-1">
                     <p className="text-[9px] font-black text-zinc-600 uppercase px-2 py-1">Валюта оплаты</p>
                     <button
-                      onClick={() => setPreferred('USD')}
+                      onClick={() => { setPreferred('USD'); setCurMenuOpen(false) }}
                       className={`w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
                         !player.preferred_currency || player.preferred_currency === 'USD'
                           ? 'bg-yellow-500 text-black'
@@ -934,7 +941,7 @@ export default function Home() {
                       .map((h: any) => (
                         <button
                           key={h.id}
-                          onClick={() => setPreferred(h.custom_currencies.ticker)}
+                          onClick={() => { setPreferred(h.custom_currencies.ticker); setCurMenuOpen(false) }}
                           className={`w-full flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold transition-all ${
                             player.preferred_currency === h.custom_currencies.ticker
                               ? 'bg-emerald-500 text-black'
@@ -1449,7 +1456,7 @@ export default function Home() {
                       ? 'border-yellow-500 bg-yellow-500/10'
                       : 'border-zinc-700 bg-zinc-800/30 hover:border-zinc-600'
                   }`}
-                  onClick={() => setPreferred('USD')}
+                  onClick={() => { setPreferred('USD'); setCurMenuOpen(false) }}
                 >
                   <div className="flex items-center gap-2 mb-2">
                     <span className="text-xl">💵</span>
@@ -1476,7 +1483,7 @@ export default function Home() {
                             ? 'border-emerald-500 bg-emerald-500/10'
                             : 'border-zinc-700 bg-zinc-800/30 hover:border-zinc-600'
                         }`}
-                        onClick={() => setPreferred(h.custom_currencies.ticker)}
+                        onClick={() => { setPreferred(h.custom_currencies.ticker); setCurMenuOpen(false) }}
                       >
                         <div className="flex items-center gap-2 mb-2">
                           <span className="text-xl">{h.custom_currencies.emoji}</span>

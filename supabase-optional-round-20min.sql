@@ -1,0 +1,435 @@
+-- ============================================================
+--  ОПЦИЯ: РАУНД 20 МИНУТ ВМЕСТО 10 (по желанию владельца)
+--
+--  Зачем: при цене военных заводов и текущей добыче танки/ракеты не
+--  успевают появиться за 600 секунд (см. заметку в AUDIT_TODO.md).
+--  Этот файл меняет ТОЛЬКО длительность раунда: 600 → 1200 секунд.
+--  Экономика, цены и производство остаются прежними.
+--
+--  Не запускайте, если не хотите менять правила: файл не является
+--  частью обязательных миграций.
+--
+--  ЗАПУСК: Supabase → SQL Editor → Run. Идемпотентно.
+-- ============================================================
+
+create or replace function public.run_economy_tick(p_session uuid)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_now timestamptz := now();
+  v_status text;
+  v_players int := 0;
+  v_destroyed numeric := 0;
+  r record;
+  b record;
+  v_next int;                                   -- E-16
+
+  v_bricks numeric; v_steel numeric; v_energy numeric;
+  v_bombs numeric; v_details numeric; v_tax numeric;
+  v_soldiers numeric; v_rockets numeric; v_tanks numeric; v_planes numeric;
+  v_katyushas numeric;                                   -- C-02
+  v_rb numeric; v_rs numeric; v_re numeric;
+  v_upkeep numeric; v_pop numeric; v_paid numeric;
+
+  v_sb_count int;
+  v_sb_tax numeric;
+  v_details_need numeric;
+  v_details_avail numeric;
+  v_ratio numeric;
+  v_details_used numeric;
+
+  v_gov text;                                            -- C-03
+  v_gov_money numeric;
+  v_gov_res numeric;
+  v_gov_mil numeric;
+  v_gov_feudal numeric;
+  v_gov_upkeep numeric;
+  v_gov_pop numeric;
+  v_gov_stab numeric;
+  v_empire_bonus numeric;
+  v_hex_cnt int;
+  v_bonus_tax numeric;                                   -- C-06
+
+  v_transfer numeric;                                    -- C-04
+  v_barracks_cnt int;
+  v_sfact_cnt int;
+  v_airb_cnt int;
+  v_rlaunch_cnt int;
+  v_mfact_cnt int;
+
+  v_started timestamptz;                                 -- C-09
+  v_winner uuid;
+  n record;
+
+  c_details_per_business constant numeric := 2;
+  c_factory_rate constant numeric := 3;
+begin
+  if p_session is null then
+    return jsonb_build_object('ok', false, 'reason', 'no_session');
+  end if;
+
+  -- A-18: тик идёт ТОЛЬКО в активной партии
+  select status into v_status from public.game_sessions where id = p_session;
+  if v_status is null then
+    return jsonb_build_object('ok', false, 'reason', 'no_session');
+  end if;
+  if v_status <> 'active' then
+    return jsonb_build_object('ok', false, 'reason', 'session_' || v_status);
+  end if;
+
+  perform set_config('nexus.trusted', 'on', true);
+
+  -- C-09: через 1200 секунд (20 минут) после старта раунд завершается —
+  -- побеждает игрок с максимальной казной (money + tax_reserve)
+  select started_at into v_started
+    from public.game_sessions
+   where id = p_session;
+
+  if coalesce(v_started, v_now) + interval '1200 seconds' <= v_now then
+    select p.id into v_winner
+      from public.players p
+     where p.game_session_id = p_session
+     order by coalesce(p.money, 0) + coalesce(p.tax_reserve, 0) desc
+     limit 1;
+
+    update public.game_sessions
+       set status = 'finished', winner_id = v_winner, ends_at = v_now
+     where id = p_session
+       and status = 'active';
+
+    if found then
+      for n in select id from public.players where game_session_id = p_session loop
+        insert into public.notifications (player_id, notification_type, title, message, priority)
+        values (n.id, 'game_end', '🏁 ИГРА ЗАВЕРШЕНА',
+                '🏆 Время раунда истекло — победитель определён по итоговой казне', 'high');
+      end loop;
+    end if;
+
+    return jsonb_build_object('ok', false, 'reason', 'round_finished', 'winner', v_winner);
+  end if;
+
+  insert into public.game_ticks (session_id) values (p_session)
+  on conflict (session_id) do nothing;
+
+  update public.game_ticks
+     set last_tick = v_now, tick_count = tick_count + 1
+   where session_id = p_session
+     and last_tick < v_now - interval '55 seconds';
+
+  if not found then
+    -- E-16: сообщаем клиенту, сколько ждать; без next_in таймер замирает на 0:00
+    select greatest(0, ceil(extract(epoch from (last_tick + interval '55 seconds' - v_now))))::int
+      into v_next
+      from public.game_ticks
+     where session_id = p_session;
+    return jsonb_build_object('ok', false, 'reason', 'too_soon', 'next_in', coalesce(v_next, 0));
+  end if;
+
+  for r in
+    select id, money, soldiers, tanks, rockets, planes,
+           coalesce(details_reserve, 0) as details_reserve,
+           coalesce(tax_reserve, 0) as tax_reserve,
+           coalesce(population, 0) as population,
+           coalesce(government_type, 'republic') as government_type
+      from public.players
+     where game_session_id = p_session
+  loop
+    v_bricks := 0; v_steel := 0; v_energy := 0;
+    v_bombs := 0; v_details := 0; v_tax := 0;
+    v_soldiers := 0; v_rockets := 0; v_tanks := 0; v_planes := 0;
+    v_katyushas := 0;
+    v_sb_tax := 0; v_sb_count := 0;
+
+    -- C-03: модификаторы формы правления игрока
+    v_gov := r.government_type;
+    v_gov_money := case v_gov
+                      when 'republic'            then 1.10
+                      when 'feudal_principality' then 0.75
+                      when 'monarchy'            then 1.25
+                      when 'military_junta'      then 0.65
+                      when 'theocracy'           then 0.85
+                      when 'oligarchy'           then 1.25
+                      when 'anarchy'             then 0.70
+                      when 'empire'              then 1.20
+                      when 'merchant_republic'  then 1.50
+                      else 1.0
+                    end;
+    v_gov_res := case v_gov
+                   when 'republic'          then 1.10
+                   when 'monarchy'          then 0.80
+                   when 'theocracy'         then 1.15
+                   when 'oligarchy'         then 1.35
+                   when 'anarchy'           then 0.80
+                   when 'empire'            then 0.85
+                   when 'merchant_republic' then 0.75
+                   else 1.0
+                 end;
+    v_gov_feudal := case v_gov
+                      when 'feudal_principality' then 1.30
+                      else 1.0
+                    end;
+    v_gov_mil := case v_gov
+                   when 'feudal_principality' then 0.80
+                   when 'monarchy'            then 0.90
+                   when 'military_junta'     then 1.40
+                   when 'theocracy'           then 0.70
+                   when 'oligarchy'           then 0.65
+                   when 'merchant_republic'  then 0.60
+                   else 1.0
+                 end;
+    v_gov_upkeep := case v_gov
+                      when 'anarchy' then 0.40
+                      else 1.0
+                    end;
+    v_gov_pop := case v_gov
+                   when 'feudal_principality' then 1.15
+                   when 'military_junta'     then 0.80
+                   when 'theocracy'          then 1.25
+                   when 'oligarchy'          then 0.85
+                   else 1.0
+                 end;
+    v_gov_stab := case v_gov
+                    when 'monarchy'       then 1.20
+                    when 'military_junta' then 0.75
+                    when 'theocracy'      then 1.40
+                    when 'oligarchy'      then 0.80
+                    when 'anarchy'        then 0.60
+                    when 'empire'         then 0.80
+                    when 'horde'          then 0.70
+                    else 1.0
+                  end;
+
+    -- C-03: империя — +5% денег и ресурсов за каждые 3 гекса
+    select count(*) into v_hex_cnt
+      from public.territories
+     where owner_id = r.id
+       and (session_id = p_session or session_id is null);
+    v_empire_bonus := case v_gov
+                        when 'empire' then floor(v_hex_cnt / 3) * 0.05
+                        else 0
+                      end;
+
+    -- 1) Территории: базовое производство (зависит от стабильности;
+    --    C-03: эффективная стабильность = стабильность × форма правления, ≤ 100)
+    select
+      coalesce(sum(case when least(coalesce(stability,0) * v_gov_stab, 100) >= 100 then 40*1.5
+                        when least(coalesce(stability,0) * v_gov_stab, 100) >= 50  then 40*1.0
+                        when least(coalesce(stability,0) * v_gov_stab, 100) >= 25  then 40*0.5 else 0 end),0),
+      coalesce(sum(case when least(coalesce(stability,0) * v_gov_stab, 100) >= 100 then 20*1.5
+                        when least(coalesce(stability,0) * v_gov_stab, 100) >= 50  then 20*1.0
+                        when least(coalesce(stability,0) * v_gov_stab, 100) >= 25  then 20*0.5 else 0 end),0),
+      coalesce(sum(case when least(coalesce(stability,0) * v_gov_stab, 100) >= 100 then 30*1.5
+                        when least(coalesce(stability,0) * v_gov_stab, 100) >= 50  then 30*1.0
+                        when least(coalesce(stability,0) * v_gov_stab, 100) >= 25  then 30*0.5 else 0 end),0),
+      coalesce(sum(case when least(coalesce(stability,0) * v_gov_stab, 100) >= 100 then 25*1.5
+                        when least(coalesce(stability,0) * v_gov_stab, 100) >= 50  then 25*1.0
+                        when least(coalesce(stability,0) * v_gov_stab, 100) >= 25  then 25*0.5 else 0 end),0),
+      coalesce(count(*) filter (where least(coalesce(stability,0) * v_gov_stab, 100) >= 50),0) * 0.05
+    into v_bricks, v_steel, v_energy, v_tax, v_pop
+    from public.territories
+    where owner_id = r.id
+      and (session_id = p_session or session_id is null);
+
+    -- 2) A-19: бонусы месторождений строго в рамках комнаты (без суммирования чужих комнат)
+    select
+      coalesce(sum(case when hr.resource_type = 'bricks' then 60 else 0 end), 0),
+      coalesce(sum(case when hr.resource_type = 'steel'  then 30 else 0 end), 0),
+      coalesce(sum(case when hr.resource_type = 'energy' then 45 else 0 end), 0)
+    into v_rb, v_rs, v_re
+    from public.territories t
+    join lateral (
+      select h.resource_type
+        from public.hex_resources h
+       where h.x = t.x and h.y = t.y
+         and (h.session_id = p_session or h.session_id is null)
+       order by (h.session_id = p_session) desc nulls last
+       limit 1
+    ) hr on true
+    where t.owner_id = r.id
+      and (t.session_id = p_session or t.session_id is null);
+
+    v_bricks := v_bricks + v_rb;
+    v_steel  := v_steel  + v_rs;
+    v_energy := v_energy + v_re;
+
+    -- 3) Производство зданий (уровень зажат в 1..3)
+    for b in
+      select building_type, least(3, greatest(1, coalesce(level, 1))) as lvl
+        from public.buildings
+       where owner_id = r.id
+         and coalesce(status, 'completed') = 'completed'
+    loop
+      if    b.building_type = 'factory'             then v_details  := v_details  + c_factory_rate * b.lvl;
+      elsif b.building_type = 'small_business'      then
+        v_sb_count := v_sb_count + 1;
+        v_sb_tax   := v_sb_tax + 40 * b.lvl;
+      elsif b.building_type = 'power_plant'         then v_energy   := v_energy   + 60  * b.lvl;   -- C-01: 50 → 60
+      elsif b.building_type = 'concrete_mine'       then v_bricks   := v_bricks   + 70  * b.lvl;
+      elsif b.building_type = 'steel_factory'       then v_steel    := v_steel    + 45  * b.lvl;
+      elsif b.building_type = 'steel_smelter'       then v_steel    := v_steel    + 70  * b.lvl;   -- C-01: 45 → 70
+      elsif b.building_type = 'logging_camp'        then v_bricks   := v_bricks   + 35  * b.lvl;   -- C-01: 50 → 35
+      elsif b.building_type = 'steel_smelter_money' then v_steel    := v_steel    + 30  * b.lvl;   -- C-01: 60 → 30
+      elsif b.building_type = 'solar_plant'         then v_energy   := v_energy   + 80  * b.lvl;
+      elsif b.building_type = 'military_factory'    then v_bombs    := v_bombs    + 2   * b.lvl;
+      elsif b.building_type = 'barracks'            then v_soldiers := v_soldiers + 1.5 * b.lvl;
+      elsif b.building_type = 'rocket_launcher'     then v_rockets  := v_rockets  + 0.15* b.lvl;
+      elsif b.building_type = 'strategic_factory'   then            -- C-02: танки + катюши (заряды залпа)
+        v_tanks     := v_tanks     + 0.4  * b.lvl;
+        v_katyushas := v_katyushas + 0.25 * b.lvl;
+      elsif b.building_type = 'tank_factory'        then v_tanks    := v_tanks    + 0.4 * b.lvl;   -- легаси-постройки (C-01)
+      elsif b.building_type = 'airbase'             then v_planes   := v_planes   + 0.5 * b.lvl;
+      end if;
+    end loop;
+
+    -- 4) Снабжение предприятий деталями
+    if v_sb_count > 0 then
+      v_details_need  := v_sb_count * c_details_per_business;
+      v_details_avail := coalesce(r.details_reserve, 0) + v_details;
+
+      if v_details_avail >= v_details_need then
+        v_ratio := 1;
+        v_details_used := v_details_need;
+      else
+        v_ratio := v_details_avail / v_details_need;
+        v_details_used := v_details_avail;
+      end if;
+
+      v_tax := v_tax + round(v_sb_tax * v_ratio);
+      v_details := v_details - v_details_used;
+    end if;
+
+    -- C-03: применение модификаторов формы правления к добыче
+    v_bricks    := v_bricks    * v_gov_res * v_gov_feudal * (1 + v_empire_bonus);
+    v_steel     := v_steel     * v_gov_res * v_gov_feudal * (1 + v_empire_bonus);
+    v_energy    := v_energy    * v_gov_res * (1 + v_empire_bonus);
+    v_soldiers  := v_soldiers  * v_gov_mil;
+    v_rockets   := v_rockets   * v_gov_mil;
+    v_tanks     := v_tanks     * v_gov_mil;
+    v_planes    := v_planes    * v_gov_mil;
+    v_bombs     := v_bombs     * v_gov_mil;
+    v_katyushas := v_katyushas * v_gov_mil;
+    v_pop       := v_pop       * v_gov_pop;
+
+    -- C-06: income_bonus завершённых зданий добавляется к налогу
+    select coalesce(sum(case bd.building_type
+                          when 'factory'           then 10
+                          when 'small_business'    then 15
+                          when 'power_plant'       then 5
+                          when 'concrete_mine'     then 5
+                          when 'steel_factory'     then 8
+                          when 'steel_smelter'     then 8
+                          when 'military_factory'  then 5
+                          when 'strategic_point'   then 25
+                          when 'road'              then 8
+                          when 'port'              then 20
+                          when 'capital'           then 30
+                          else 0
+                        end), 0)
+      into v_bonus_tax
+      from public.buildings bd
+     where bd.owner_id = r.id
+       and coalesce(bd.status, 'completed') = 'completed';
+
+    -- Налог: × форма правления + империя (C-03) + бонусы зданий (C-06)
+    --        + 0.5$ за единицу населения (C-12) + 2$ за самолёт (C-02)
+    v_tax := v_tax * v_gov_money * (1 + v_empire_bonus)
+           + v_bonus_tax
+           + round(r.population * 0.5)
+           + 2 * coalesce(r.planes, 0);
+
+    -- 5) Содержание армии (C-03: анархия платит 40%)
+    v_upkeep := round((
+        coalesce(r.soldiers,0)*0.5 + coalesce(r.tanks,0)*15 +
+        coalesce(r.rockets,0)*40  + coalesce(r.planes,0)*25
+      ) * v_gov_upkeep, 2);
+
+    -- C-04: автоперевод налога в деньги на содержание (до дезертирства)
+    v_transfer := 0;
+    if coalesce(r.money, 0) < v_upkeep and r.tax_reserve > 0 then
+      v_transfer := least(r.tax_reserve, v_upkeep - coalesce(r.money, 0));
+
+      update public.players
+         set money      = coalesce(money, 0) + v_transfer,
+             tax_reserve = greatest(0, coalesce(tax_reserve, 0) - v_transfer)
+       where id = r.id;
+
+      insert into public.money_ledger (session_id, player_id, kind, source, amount)
+      values (p_session, r.id, 'sink', 'tax_auto_transfer', v_transfer);
+
+      r.money := coalesce(r.money, 0) + v_transfer;
+    end if;
+
+    v_paid := least(v_upkeep, greatest(0, coalesce(r.money, 0)));
+
+    -- C-04: количество профильных зданий для потолков юнитов
+    select coalesce(count(*) filter (where building_type = 'barracks'), 0),
+           coalesce(count(*) filter (where building_type = 'strategic_factory'), 0),
+           coalesce(count(*) filter (where building_type = 'airbase'), 0),
+           coalesce(count(*) filter (where building_type = 'rocket_launcher'), 0),
+           coalesce(count(*) filter (where building_type = 'military_factory'), 0)
+      into v_barracks_cnt, v_sfact_cnt, v_airb_cnt, v_rlaunch_cnt, v_mfact_cnt
+      from public.buildings
+     where owner_id = r.id
+       and coalesce(status, 'completed') = 'completed';
+
+    -- 6) Начисление (C-04: потолки юнитов = база + за профильное здание)
+    update public.players set
+      bricks_reserve  = greatest(0, coalesce(bricks_reserve,0)  + round(v_bricks)),
+      steel_reserve   = greatest(0, coalesce(steel_reserve,0)   + round(v_steel)),
+      energy_reserve  = greatest(0, coalesce(energy_reserve,0)   + round(v_energy)),
+      bombs_reserve   = least(greatest(0, coalesce(bombs_reserve,0)   + round(v_bombs)),
+                              20 + 10 * v_mfact_cnt),
+      details_reserve = greatest(0, coalesce(details_reserve,0) + v_details),
+      tax_reserve     = greatest(0, coalesce(tax_reserve,0)    + round(v_tax)),
+      population      = greatest(0, coalesce(population,0)       + v_pop),
+      soldiers        = least(greatest(0, coalesce(soldiers,0)         + round(v_soldiers*100)/100),
+                              15 + 10 * v_barracks_cnt),
+      rockets         = least(greatest(0, coalesce(rockets,0)         + round(v_rockets *100)/100),
+                              10 + 5 * v_rlaunch_cnt),
+      tanks           = least(greatest(0, coalesce(tanks,0)           + round(v_tanks   *100)/100),
+                              3 + 2 * v_sfact_cnt),
+      planes          = least(greatest(0, coalesce(planes,0)          + round(v_planes  *100)/100),
+                              2 + 2 * v_airb_cnt),
+      katyushas       = least(greatest(0, coalesce(katyushas,0)        + round(v_katyushas*100)/100),
+                              20 + 10 * v_sfact_cnt),
+      money           = greatest(0, coalesce(money,0)            - v_upkeep)
+    where id = r.id;
+
+    -- 7) Дезертирство (по деньгам ПОСЛЕ автоперевода налога)
+    if coalesce(r.money,0) < v_upkeep then
+      update public.players set
+        soldiers = greatest(0, floor(coalesce(soldiers,0)*0.75)),
+        tanks    = greatest(0, floor(coalesce(tanks,0)    *0.75)),
+        rockets  = greatest(0, floor(coalesce(rockets,0)  *0.75)),
+        planes   = greatest(0, floor(coalesce(planes,0)   *0.75))
+      where id = r.id;
+    end if;
+
+    -- 8) Бухгалтерия
+    if v_paid > 0 then
+      insert into public.money_ledger (session_id, player_id, kind, source, amount)
+      values (p_session, r.id, 'sink', 'army_upkeep', v_paid);
+      v_destroyed := v_destroyed + v_paid;
+    end if;
+
+    v_players := v_players + 1;
+  end loop;
+
+  return jsonb_build_object('ok', true, 'players', v_players, 'destroyed', v_destroyed);
+end;
+$$;
+
+revoke execute on function public.run_economy_tick(uuid) from public, anon;
+
+-- Длительность раунда на клиенте (ROUND_DURATION в app/map/constants.ts)
+-- должна совпадать: поменяйте 600 на 1200 и задеплойте клиент.
+
+notify pgrst, 'reload schema';
+
+select
+  (select count(*) from pg_proc
+    where pronamespace = 'public'::regnamespace and proname = 'run_economy_tick'
+      and prosrc like '%1200 seconds%')                            as "раунд 20 минут (нужно 1)";

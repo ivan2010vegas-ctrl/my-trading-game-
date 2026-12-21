@@ -1,5 +1,5 @@
 'use client'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { GOVERNMENT_TYPES, PRESET_COLORS } from '../map/constants'
 import { ensureAuth, getAuthError } from '@/lib/auth'
@@ -148,7 +148,7 @@ const ROOM_PLAYERS_POLL_MS = 5000
 // Колонки комнаты для списка «Открытые комнаты» (select('*') не нужен)
 const SESSION_LIST_COLS = 'id, code, status, created_at'
 // Колонки игрока для списка в комнате (без ресурсов/армии — они здесь не показываются)
-const ROOM_PLAYER_COLS = 'id, name, color, government_type'
+const ROOM_PLAYER_COLS = 'id, name, color, government_type, is_bot'
 
 export default function LobbyPage() {
   const router = useRouter()
@@ -166,6 +166,20 @@ export default function LobbyPage() {
   const loadRooms = async () => {
     setRoomsLoading(true)
     setRoomsError('')
+
+    // E-20: после закрытия политики `players` чужие строки не читаются, поэтому
+    // счётчик игроков приходит серверной функцией lobby_rooms(). Если миграция
+    // ещё не применена — падаем на старый способ (две выборки), чтобы экран работал.
+    const { data: rpcRooms, error: rpcRoomsErr } = await callRpc('lobby_rooms', {})
+    if (!rpcRoomsErr && Array.isArray(rpcRooms)) {
+      setRooms((rpcRooms as any[]).map((r: any) => ({
+        id: r.id, code: r.code, status: r.status, created_at: r.created_at,
+        playerCount: Number(r.players) || 0,
+      })))
+      setRoomsLoading(false)
+      return
+    }
+
     const { data, error: lsErr } = await callTable('game_sessions', q =>
       q.select(SESSION_LIST_COLS)
         .in('status', ['lobby', 'active'])
@@ -413,6 +427,15 @@ export default function LobbyPage() {
 
     let cancelled = false
     const t = setTimeout(async () => {
+      // E-20: после закрытия политики `players` чужие строки не читаются,
+      // поэтому спрашиваем серверную функцию. Старый способ — резервный.
+      const { data: hasRpc, error: hasErr } = await callRpc('room_has_player', {
+        p_code: code, p_name: playerName.trim(),
+      })
+      if (!cancelled && !hasErr) {
+        setReturningPlayer(hasRpc === true || hasRpc === 'true')
+        return
+      }
       const { data: s } = await sb.from('game_sessions')
         .select('id').eq('code', code).maybeSingle()
       if (!s || cancelled) { setReturningPlayer(false); return }
@@ -583,6 +606,42 @@ const joinRoom = async () => {
     setTimeout(() => router.push('/map'), 1500)
   }
 
+  // E-22: бот в комнату — чтобы можно было играть, когда людей мало.
+  // Добавляет только хост; сервер ведёт бота сам (см. supabase-bots.sql).
+  const [addingBot, setAddingBot] = useState(false)
+  const addBot = async () => {
+    if (!session || addingBot) return
+    setAddingBot(true)
+    setError('')
+    try {
+      const { data, error } = await callRpc('add_bot', { p_session_id: session.id })
+      if (error) {
+        setError(
+          /function|schema cache/i.test(error.message)
+            ? 'База не обновлена: запустите supabase-bots.sql в Supabase SQL Editor.'
+            : 'Не удалось добавить бота: ' + describeDbError(error)
+        )
+        return
+      }
+      const r = data as any
+      if (!r?.ok) {
+        setError(
+          r?.reason === 'room_full' ? 'В комнате уже 4 игрока.' :
+          r?.reason === 'not_host'  ? 'Ботов может добавлять только хост.' :
+          r?.reason === 'finished'  ? 'Партия уже завершена.' :
+          r?.reason === 'not_member' ? 'Сначала войдите в комнату.' :
+          'Не удалось добавить бота'
+        )
+        return
+      }
+      await fetchRoomPlayers(session.id)
+    } catch (e: any) {
+      setError('Не удалось добавить бота: ' + describeDbError(e))
+    } finally {
+      setAddingBot(false)
+    }
+  }
+
   // E-05: выход из комнаты — атомарная серверная операция leave_game_room
   // (supabase-e-complete.sql). Раньше клиент делал прямой delete из players:
   // не проверялся результат, из идущей партии можно было «выйти» и сломать её,
@@ -641,6 +700,20 @@ const joinRoom = async () => {
 
   const isHost = session && myPlayer && session.host_id === myPlayer.id
 
+  // F-08: звёзды генерируются ОДИН раз (useMemo), а не при каждом ререндере.
+  // Раньше Math.random() вызывался в разметке: на каждое обновление состояния
+  // (а лобби опрашивает статус раз в 5 с) звёзды прыгали по экрану.
+  const stars = useMemo(
+    () => Array.from({ length: 80 }, () => ({
+      size: Math.random() * 2 + 1,
+      left: Math.random() * 100,
+      top: Math.random() * 100,
+      opacity: Math.random() * 0.5 + 0.1,
+      dur: 2 + Math.random() * 4,
+    })),
+    [],
+  )
+
   // Экран запуска игры
   if (starting) return (
     <main className="min-h-screen flex items-center justify-center text-white"
@@ -665,14 +738,14 @@ const joinRoom = async () => {
     }}>
       {/* Звёзды */}
       <div className="absolute inset-0 overflow-hidden pointer-events-none">
-        {Array.from({ length: 80 }, (_, i) => (
+        {stars.map((s, i) => (
           <div key={i} className="absolute rounded-full bg-white" style={{
-            width: Math.random() * 2 + 1 + 'px',
-            height: Math.random() * 2 + 1 + 'px',
-            left: Math.random() * 100 + '%',
-            top: Math.random() * 100 + '%',
-            opacity: Math.random() * 0.5 + 0.1,
-            animation: `twinkle ${2 + Math.random() * 4}s infinite`,
+            width: s.size + 'px',
+            height: s.size + 'px',
+            left: s.left + '%',
+            top: s.top + '%',
+            opacity: s.opacity,
+            animation: `twinkle ${s.dur}s infinite`,
           }}/>
         ))}
       </div>
@@ -875,10 +948,19 @@ const joinRoom = async () => {
             <div className="bg-black/40 backdrop-blur-sm border border-white/10 rounded-3xl p-6">
               <div className="flex justify-between items-center mb-4">
                 <p className="text-[10px] font-black text-zinc-500 uppercase">Игроки {players.length}/4</p>
-                <div className="flex gap-1">
+                <div className="flex items-center gap-3">
+                  {/* E-22: хост может позвать бота, если людей мало */}
+                  {isHost && session.status === 'lobby' && players.length < 4 && (
+                    <button onClick={addBot} disabled={addingBot}
+                      className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-sky-700/60 text-sky-300 hover:text-white hover:border-sky-400 hover:bg-sky-900/30 transition-all disabled:opacity-40">
+                      {addingBot ? '⏳' : '🤖 + Бот'}
+                    </button>
+                  )}
+                  <div className="flex gap-1">
                   {Array.from({ length: 4 }, (_, i) => (
                     <div key={i} className={`w-2 h-2 rounded-full ${i < players.length ? 'bg-green-500' : 'bg-zinc-800'}`}/>
                   ))}
+                  </div>
                 </div>
               </div>
               <div className="space-y-2">
@@ -892,6 +974,7 @@ const joinRoom = async () => {
                       <div className="flex-1">
                         <div className="flex items-center gap-2 mb-1">
                           <span className="font-black text-white">{p.name}</span>
+                          {p.is_bot && <span className="text-[9px] bg-sky-700 text-sky-100 px-2 rounded-full">🤖 БОТ</span>}
                           {isMe && <span className="text-[9px] bg-yellow-500 text-black px-2 rounded-full">ВЫ</span>}
                           {isH && <span className="text-[9px] bg-amber-700 text-amber-200 px-2 rounded-full">ХОСТ</span>}
                         </div>

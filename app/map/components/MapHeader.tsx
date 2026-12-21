@@ -10,6 +10,8 @@ interface Props {
   dispPlayer: any
   myResources: any
   timeLeft: number
+  /** F-05: сколько секунд осталось до конца раунда (null — раунд не идёт) */
+  roundLeft?: number | null
   players: any[]
   myGP: any
   deleteMode: boolean
@@ -29,7 +31,7 @@ interface Props {
 
 export function MapHeader({
   soundOn, onToggleSound, onOpenStats, onOpenHistory, onOpenResources,
-  dispPlayer, myResources, timeLeft, players, myGP,
+  dispPlayer, myResources, timeLeft, roundLeft = null, players, myGP,
   deleteMode, onToggleDelete, expandMode, onCancelExpand,
   tankMoveMode, onCancelTankMove, tankFireMode, onCancelTankFire,
   rocketMode, onCancelRocket,
@@ -94,6 +96,18 @@ export function MapHeader({
                   ? '⏳ —'
                   : `⏳ ${Math.floor(timeLeft / 60)}:${String(timeLeft % 60).padStart(2, '0')}`}
               </span>
+              {roundLeft !== null && (
+                <span
+                  className={`text-xs font-mono px-2 py-0.5 rounded-full ${roundLeft <= 60 ? 'bg-red-900/60 text-red-300 animate-pulse' : 'bg-zinc-800 text-zinc-300'}`}
+                  title="Сколько осталось до конца раунда. Побеждает тот, у кого больше казна."
+                >
+                  {/* если время по клиентским константам вышло, а сервер ещё не закрыл партию —
+                      показываем «итоги», а не застывшее 0:00 */}
+                  {roundLeft === 0
+                    ? '🏁 итоги'
+                    : `🏁 ${Math.floor(roundLeft / 60)}:${String(roundLeft % 60).padStart(2, '0')}`}
+                </span>
+              )}
             </button>
           )}
 

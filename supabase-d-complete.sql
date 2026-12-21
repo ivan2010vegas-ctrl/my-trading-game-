@@ -200,7 +200,8 @@ begin
   select coalesce(sum(amount), 0) into v_circulating
     from public.currency_holdings
    where currency_id = v_cur.id;
-  if coalesce(v_cur.total_supply, 0) > 0 and v_circulating + p_amount > v_cur.total_supply + 0.0001 then
+  -- E-19: покупка — перевод из резерва эмитента, сумма остатков не меняется
+  if coalesce(v_cur.total_supply, 0) > 0 and v_circulating > v_cur.total_supply + 0.0001 then
     return jsonb_build_object('ok', false, 'reason', 'insufficient_supply',
                               'available', greatest(0, coalesce(v_owner_amt, 0)));
   end if;
@@ -354,6 +355,8 @@ declare
   v_usd      numeric;
   v_out      numeric;
   v_rows     int;
+  v_cur_id   uuid;      -- E-21
+  v_cur_rate numeric;
 begin
   if p_amount is null or p_amount <= 0 then
     return jsonb_build_object('ok', false, 'reason', 'bad_amount');
@@ -419,11 +422,22 @@ begin
     do update set amount = round((coalesce(public.currency_holdings.amount, 0) + excluded.amount)::numeric, 4);
   end if;
 
+  -- E-21: валюту и курс выбираем обычным if: обращение к полю НЕприсвоенной
+  -- record-переменной (v_to_cur при обмене В USD, v_from_cur при обмене ИЗ USD)
+  -- роняло функцию с 55000 «record ... is not assigned yet».
+  if v_from = 'USD' then
+    v_cur_id   := v_to_cur.id;
+    v_cur_rate := v_to_cur.current_rate;
+  else
+    v_cur_id   := v_from_cur.id;
+    v_cur_rate := v_from_cur.current_rate;
+  end if;
+
   insert into public.currency_transactions (
     from_user_id, to_user_id, currency_id, amount, rate_at_time, usd_equivalent, tx_type
   ) values (
-    v_actor, v_actor, coalesce(v_from_cur.id, v_to_cur.id),
-    p_amount, coalesce(v_from_cur.current_rate, 1), round(v_usd, 2), 'convert'
+    v_actor, v_actor, v_cur_id,
+    p_amount, coalesce(v_cur_rate, 1), round(v_usd, 2), 'convert'
   );
 
   return jsonb_build_object('ok', true, 'received', v_out);
@@ -525,13 +539,13 @@ begin
   -- Учёт эмиссии (D-06): покупка акции частного эмитента — встречный платёж ему
   -- (деньги списаны у него же), ликвидность выкупа не растёт. Покупка акции IPO
   -- — первичное размещение: issued_qty растёт, а с ним и лимит выкупа.
-  if v_stock.owner_id is null then
-    insert into public.stock_emission (stock_id, issued_qty)
-    values (v_stock.id, p_qty)
-    on conflict (stock_id) do update
-      set issued_qty = coalesce(public.stock_emission.issued_qty, 0) + excluded.issued_qty,
-          updated_at = now();
-  end if;
+  -- E-18: issued_qty растёт при ЛЮБОЙ покупке (не только IPO): иначе лимит
+  -- выкупа у частного эмитента всегда 0 и продать акцию невозможно.
+  insert into public.stock_emission (stock_id, issued_qty)
+  values (v_stock.id, p_qty)
+  on conflict (stock_id) do update
+    set issued_qty = coalesce(public.stock_emission.issued_qty, 0) + excluded.issued_qty,
+        updated_at = now();
 
   if v_stock.owner_id is not null and v_stock.owner_id <> v_actor then
     select coalesce(
@@ -627,6 +641,16 @@ begin
     return jsonb_build_object('ok', false, 'reason', 'no_liquidity', 'available_mm', v_free);
   end if;
 
+  v_gross  := round(coalesce(v_stock.price, 0) * p_qty, 2);
+  v_payout := greatest(0, round(v_gross * 0.98, 2));
+
+  -- E-18: выкуп частной акции оплачивает ЭМИТЕНТ (иначе система печатала деньги)
+  if v_stock.owner_id is not null and v_payout > 0 then
+    if not public._take_balance(v_stock.owner_id, v_payout) then
+      return jsonb_build_object('ok', false, 'reason', 'issuer_no_funds');
+    end if;
+  end if;
+
   update public.stock_emission
      set buyer_qty = coalesce(buyer_qty, 0) + p_qty, updated_at = now()
    where stock_id = p_stock_id;
@@ -638,9 +662,6 @@ begin
        set quantity = v_hold.quantity - p_qty
      where id = v_hold.id;
   end if;
-
-  v_gross  := round(coalesce(v_stock.price, 0) * p_qty, 2);
-  v_payout := greatest(0, round(v_gross * 0.98, 2));
 
   if not public._give_balance(v_actor, v_payout) then
     raise exception 'Не удалось зачислить средства продавцу';

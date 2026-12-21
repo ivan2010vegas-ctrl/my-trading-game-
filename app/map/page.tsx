@@ -14,7 +14,7 @@ import { TankShellAnimation } from './components/TankShellAnimation'
 import {
   SIZE, COLS, ROWS, BUILDING_TYPES, BUILDING_CATEGORIES, INFRA_BUILDING_IDS,
   RESOURCE_ICONS, RESOURCE_TYPES, PLAYER_NAMES, PRESET_COLORS, hexCenter, hexPoints, hexesInRadius,
-  hexDistance, areNeighbors, applyServerCosts, type BuildingCostRow, SERVER_BALANCE, stabilityMult
+  hexDistance, areNeighbors, applyServerCosts, type BuildingCostRow, SERVER_BALANCE, stabilityMult, ROUND_DURATION
 } from './constants'
 import { MapHeader } from './components/MapHeader'
 import { ResourcesPanel } from './components/ResourcesPanel'
@@ -84,8 +84,30 @@ function rpcErrorText(prefix: string, message: string): string {
   return `${prefix}: ${message}`
 }
 
+/**
+ * C-05/E-17: цена следующего гекса — та же формула, что в claim_territory:
+ *   500 × (1 + 0.25 × (занято гексов − 1))
+ * Раньше клиент везде показывал фиксированные «500$», хотя 5-й гекс стоит 1000$,
+ * и игрок видел «не хватает ресурсов», имея 817$ при цене 1000$.
+ */
+function claimCost(ownedHexes: number): number {
+  return Math.round(500 * (1 + 0.25 * Math.max(0, ownedHexes - 1)))
+}
+
+/** F-05: понятная причина, почему карта не загрузилась */
+function describeMapError(err: any): string {
+  const msg = String(err?.message || err || '')
+  if (/failed to fetch|network|load failed|timeout|abort/i.test(msg))
+    return 'нет связи с сервером. Проверьте интернет и нажмите «Повторить».'
+  if (/jwt|session|api key|api_key/i.test(msg))
+    return 'сессия входа не подтвердилась. Обновите страницу (F5) и войдите заново.'
+  if (/permission|42501|row-level security/i.test(msg))
+    return 'сервер отклонил чтение карты (права доступа).'
+  return msg || 'неизвестная ошибка сервера.'
+}
+
 /** Причина отказа claim_territory (основание / расширение). */
-function claimFailText(reason: string | undefined, what: string): string {
+function claimFailText(reason: string | undefined, what: string, need?: { money?: number; soldiers?: number }): string {
   switch (reason) {
     case 'game_finished':   return '🏁 Партия уже завершена.'
     case 'occupied':        return '❌ Этот гекс уже занят — выберите другой.'
@@ -93,7 +115,14 @@ function claimFailText(reason: string | undefined, what: string): string {
     case 'no_settlement':   return '❌ Сначала основайте государство.'
     case 'already_founded': return '❌ Государство уже основано — используйте «Расширить».'
     case 'out_of_bounds':   return '❌ Гекс за пределами карты.'
-    case 'no_resources':    return `❌ Недостаточно ресурсов для ${what}: нужно 500$${what === 'расширения' ? ' и 1 солдат' : ''}.`
+    case 'no_resources': {
+      // Сервер присылает точные числа (need_money / need_soldiers) — показываем их
+      const parts = [
+        need?.money    ? `$${need.money}`        : '',
+        need?.soldiers ? `${need.soldiers} солдат` : '',
+      ].filter(Boolean).join(' и ')
+      return `❌ Недостаточно ресурсов для ${what}${parts ? `: нужно ${parts}` : ''}.`
+    }
     default:                return `❌ Не удалось выполнить действие (${reason || 'неизвестная причина'}).`
   }
 }
@@ -174,6 +203,9 @@ export default function MapPage() {
   const [buildingInFlight, setBuildingInFlight] = useState<string | null>(null)
   // true, если у комнаты нет карты (раньше из-за этого клиент уходил в бесконечный цикл запросов)
   const [terrainMissing, setTerrainMissing] = useState(false)
+  // F-05: состояние загрузки и понятная причина, если карта не загрузилась
+  const [mapLoading, setMapLoading]       = useState(true)
+  const [mapError, setMapError]           = useState('')
   // Состояние текущей игровой сессии (для обработки завершения игры — A-18)
   const [gameSession, setGameSession]   = useState<any>(null)
   const [dismissedFinishModal, setDismissedFinishModal] = useState(false)
@@ -224,8 +256,12 @@ export default function MapPage() {
   const [selColor, setSelColor]   = useState('#ef4444')
   const [myGP, setMyGP]           = useState<any>(null)
   const [timeLeft, setTimeLeft]   = useState(-1)   // -1 = тик ещё не наблюдали
+  // F-05: сколько секунд до конца раунда (сервер завершает партию через ROUND_DURATION)
+  const [roundLeft, setRoundLeft] = useState<number | null>(null)
   const lastTickAt   = useRef<number | null>(null)
   const prevTickSnap = useRef<number[] | null>(null)
+  // E-16: чтобы не засыпать игрока одинаковыми ошибками тика — не чаще раза в минуту
+  const tickErrorAt  = useRef(0)
   const [soundOn, setSoundOn]     = useState(true)
 
   const [myResources, setMyResources] = useState({
@@ -363,6 +399,16 @@ export default function MapPage() {
       return { ok: false, reason: `Нужно минимум ${needSoldiers} солдат (у вас ${Math.floor(me.soldiers || 0)})` }
     }
 
+    // 4. E-17: цена гекса растёт с числом своих гексов (C-05) — проверяем ДО запроса
+    //    и говорим точную сумму, иначе игрок видит «не хватает 500$», имея 817$ при цене 1000$.
+    if (opts?.expand) {
+      const cost = claimCost(myTerrs.length)
+      const money = Number(me.money || 0)
+      if (money < cost) {
+        return { ok: false, reason: `Следующий гекс стоит $${cost} (у вас $${Math.floor(money)}). Соберите налоги или подождите тик.` }
+      }
+    }
+
     return { ok: true }
   }
 
@@ -382,7 +428,10 @@ export default function MapPage() {
       ? sb.from('players').select('*').or(`game_session_id.eq.${sid},game_session_id.is.null`)
       : sb.from('players').select('*')
 
-    const [{ data:t },{ data:p },{ data:b },{ data:hr },{ data:dip },{ data:mt },{ data:terrData },{ data:costs },{ data:sess }] = await Promise.all([
+    // F-05: раньше ошибки запросов терялись (брали только data), и при сбое сети
+    // карта просто оказывалась пустой без объяснения. Теперь показываем причину.
+    setMapLoading(true)
+    const rs = await Promise.all([
       roomQuery('territories'),
       playersQuery,
       roomQuery('buildings').neq('status','destroyed'),
@@ -395,6 +444,10 @@ export default function MapPage() {
       sb.from('building_costs').select('*'),
       sessPromise,
     ])
+    const errs = rs.map((r: any) => r?.error).filter(Boolean)
+    setMapError(errs.length ? describeMapError(errs[0]) : '')
+    setMapLoading(false)
+    const [{ data:t },{ data:p },{ data:b },{ data:hr },{ data:dip },{ data:mt },{ data:terrData },{ data:costs },{ data:sess }] = rs as any[]
     if (sess) setGameSession(sess)
     // Фильтруем объекты по текущей комнате (если задана), сохраняя совместимость с общими строками (session_id === null)
     if (t) setTerritories(sid ? t.filter((row: any) => !row.session_id || row.session_id === sid) : t)
@@ -561,7 +614,13 @@ export default function MapPage() {
   useEffect(() => {
     const h = () => setCtxMenu(null)
     window.addEventListener('click', h)
-    return () => window.removeEventListener('click', h)
+    // F-06: Esc тоже закрывает меню (раньше закрыть можно было только кликом)
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { setCtxMenu(null); setDeleteMode(false); setExpandMode(false) } }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('click', h)
+      window.removeEventListener('keydown', onKey)
+    }
   },[])
 
   // Города появляются постепенно + распространение на соседей
@@ -671,6 +730,23 @@ export default function MapPage() {
         }
       } else if (detail.reason === 'session_finished' || detail.reason === 'round_finished') {
         fetchAll()
+      } else {
+        // E-16: тик не прошёл по другой причине (ошибка базы, нет сессии, не участник).
+        // Раньше здесь просто ничего не происходило: таймер навсегда замирал на 0:00,
+        // ресурсы не росли, и понять причину было нельзя.
+        setTimeLeft(-1)
+        if (Date.now() - tickErrorAt.current > 60_000) {
+          tickErrorAt.current = Date.now()
+          toast.error(
+            detail.reason === 'rpc_error'
+              ? `Экономика не тикает: ${detail.message || 'ошибка базы'}`
+              : detail.reason === 'not_member'
+                ? 'Экономика не тикает: ваше государство не в этой комнате'
+                : detail.reason === 'game_finished'
+                  ? 'Партия завершена — экономика остановлена'
+                  : 'Экономика не тикает: нет активной комнаты'
+          )
+        }
       }
     }
 
@@ -691,6 +767,19 @@ export default function MapPage() {
       clearInterval(interval)
     }
   }, [])
+
+  // F-05: отсчёт до конца раунда. Сервер завершает партию через ROUND_DURATION
+  // секунд после started_at (правило C-09), но игрок этого не видел: в шапке была
+  // только минутная шкала тика, а он думал, что она и есть время партии.
+  useEffect(() => {
+    const started = gameSession?.started_at ? new Date(gameSession.started_at).getTime() : null
+    if (!started || gameSession?.status !== 'active') { setRoundLeft(null); return }
+    const endsAt = started + ROUND_DURATION * 1000
+    const tick = () => setRoundLeft(Math.max(0, Math.ceil((endsAt - Date.now()) / 1000)))
+    tick()
+    const iv = setInterval(tick, 1000)
+    return () => clearInterval(iv)
+  }, [gameSession?.started_at, gameSession?.status])
 
   // Определяем момент тика от других клиентов по росту ресурсов, которые увеличивает ТОЛЬКО тик
   // (налоги и население — они не начисляются разовым бонусом при захвате гекса).
@@ -946,7 +1035,10 @@ export default function MapPage() {
         }
         if (!(claimRes as any)?.ok) {
           sfx.error()
-          notify(claimFailText((claimRes as any)?.reason, 'расширения'))
+          notify(claimFailText((claimRes as any)?.reason, 'расширения', {
+            money:    Number((claimRes as any)?.need_money) || undefined,
+            soldiers: Number((claimRes as any)?.need_soldiers) || undefined,
+          }))
           fetchAll()
           return
         }
@@ -1356,6 +1448,9 @@ export default function MapPage() {
 
   const sortedPlayers = [...players].sort((a,b)=>((b.bricks_reserve||0)+(b.steel_reserve||0)+(b.energy_reserve||0)+(b.money||0))-((a.bricks_reserve||0)+(a.steel_reserve||0)+(a.energy_reserve||0)+(a.money||0)))
   const dispPlayer = myGP ? (players.find(p=>p.id===myGP.id)||myGP) : null
+  // E-17: реальная цена следующего гекса (растёт с числом своих гексов, C-05)
+  const myHexCount  = dispPlayer ? territories.filter(t => t.owner_id === dispPlayer.id).length : 0
+  const nextHexCost = claimCost(myHexCount)
   const mapWidth = COLS * Math.sqrt(3) * SIZE + SIZE * 4
   const mapHeight = ROWS * SIZE * 1.5 + SIZE * 2
   const buildCategoryIds = (BUILDING_CATEGORIES as any)[buildTab]?.ids||[]
@@ -1398,6 +1493,7 @@ export default function MapPage() {
         dispPlayer={dispPlayer}
         myResources={myResources}
         timeLeft={timeLeft}
+        roundLeft={roundLeft}
         players={players}
         myGP={myGP}
         deleteMode={deleteMode}
@@ -1449,7 +1545,7 @@ export default function MapPage() {
             <table className="w-full text-sm"><thead className="text-zinc-500 text-[10px] uppercase border-b border-zinc-800"><tr><th className="text-left py-2">Игрок</th><th className="text-right">Терр.</th><th className="text-right">🧱</th><th className="text-right">🔩</th><th className="text-right">⚡</th><th className="text-right">🪖</th><th className="text-right">🚀</th><th className="text-right">👶</th><th className="text-right">💰</th></tr></thead>
               <tbody>{sortedPlayers.map(p=>{const tc=territories.filter(t=>t.owner_id===p.id).length;return(
                 <tr key={p.id} className="border-b border-zinc-800/50">
-                  <td className="py-2"><div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full flex-shrink-0" style={{backgroundColor:p.color}}/><span className="font-bold">{p.name}</span></div></td>
+                        <td className="py-2"><div className="flex items-center gap-2"><div className="w-3 h-3 rounded-full flex-shrink-0" style={{backgroundColor:p.color}}/><span className="font-bold">{p.name}</span>{p.is_bot && <span className="text-[9px] bg-sky-700 text-sky-100 px-1.5 rounded">🤖</span>}</div></td>
                   <td className="text-right text-zinc-400">{tc}</td>
                   <td className="text-right text-yellow-400">{Math.floor(p.bricks_reserve||0)}</td>
                   <td className="text-right text-blue-400">{Math.floor(p.steel_reserve||0)}</td>
@@ -1513,7 +1609,7 @@ export default function MapPage() {
            tankMoveMode?'🛡️ Выберите гекс для перемещения танка (только свои)':
            tankFireMode?'🔥 Кликните на вражеский гекс (соседний), чтобы выстрелить из танка':
            rocketMode?rocketTarget?`🚀 Цель выбрана (${rocketTarget.col},${rocketTarget.row}) — нажмите ЗАПУСТИТЬ`:'🚀 Кликните на вражеский гекс для выбора цели':
-           expandMode?'🟢 Расширение (500$). Клик на своей территории — выход.':
+           expandMode?`🟢 Расширение (следующий гекс $${nextHexCost}). Клик на своей территории — выход.`:
            '💡 Клик по соте → меню'}
         </div>
 
@@ -1530,19 +1626,34 @@ export default function MapPage() {
           </div>
         )}
 
+        {/* F-05: раньше при сбое сети карта была просто пустой без пояснений */}
+        {mapLoading && !mapError && (
+          <div className="rounded-xl p-3 mb-3 border border-zinc-700 bg-zinc-900/40 text-zinc-400 text-xs font-medium animate-pulse">
+            ⏳ Загружаем карту…
+          </div>
+        )}
+
+        {mapError && (
+          <div className="rounded-xl p-3 mb-3 border border-red-500/40 bg-red-900/20 text-red-300 text-xs font-medium flex items-center justify-between gap-3 flex-wrap">
+            <span>⚠ Карта не загрузилась: {mapError}</span>
+            <button onClick={() => fetchAll()} className="px-3 py-1.5 rounded-lg bg-red-800/60 hover:bg-red-700 text-white font-black">
+              🔄 Повторить
+            </button>
+          </div>
+        )}
+
         {/* Контейнер карты с идеальным центрированием через Flexbox */}
         <div 
           ref={mapContainerRef}
-          className="bg-[#12161c] border border-zinc-800 rounded-2xl p-3 overflow-auto relative flex items-center justify-center"
-          style={{ height: 'auto', width: '100%', paddingTop: '100px' }}
+          className="bg-[#12161c] border border-zinc-800 rounded-2xl p-2 sm:p-3 overflow-auto relative flex items-center justify-center"
         >
+          {/* F-07: карта масштабируется по ширине экрана (viewBox + width:100%).
+              Раньше у SVG был фиксированный размер ~1120 px и paddingTop:100px,
+              поэтому на телефоне карту приходилось возить пальцем. */}
           <svg
-            width={mapWidth}
-            height={mapHeight}
-            style={{
-              display: 'block',
-              flexShrink: 0
-            }}
+            viewBox={`0 0 ${mapWidth} ${mapHeight}`}
+            preserveAspectRatio="xMidYMid meet"
+            style={{ display: 'block', width: '100%', height: 'auto', flexShrink: 0 }}
             onClick={e=>e.stopPropagation()}
           >
             <defs>
@@ -1643,13 +1754,20 @@ export default function MapPage() {
 
           {ctxMenu&&(
             <div className="fixed z-[999] bg-[#12161c] border border-zinc-700 rounded-2xl shadow-2xl p-1.5 min-w-[190px] nexus-fade-up-95 duration-100"
-              style={{left:Math.min(ctxMenu.x,window.innerWidth-220),top:Math.min(ctxMenu.y-20,window.innerHeight-450)}}
+              // F-06: не выпускаем меню за край экрана (на ноутбуках и телефонах
+              // старое top-450 уезжало вверх), и даём прокрутку, если не влезает
+              style={{
+                left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 210)),
+                top:  Math.max(8, Math.min(ctxMenu.y - 20, window.innerHeight - 240)),
+                maxHeight: 'calc(100vh - 16px)',
+                overflowY: 'auto',
+              }}
               onClick={e=>e.stopPropagation()}>
               {([
                 {a:'info',    icon:'ℹ️',  label:'Информация',    cls:'text-white',    always:true},
                 {a:'build',   icon:'🏗️', label:'Построить',     cls:'text-yellow-400',always:false,needTerr:true,needOwn:true},
                 {a:'demolish',icon:'💥',  label:'Разобрать',     cls:'text-orange-400',always:false,needTerr:true,needOwn:true,needBuilding:true},
-                {a:'expand',  icon:'🟢',  label:'Расширить',     cls:'text-green-400', always:false,needTerr:true,needOwn:true},
+                {a:'expand',  icon:'🟢',  label:`Расширить ($${nextHexCost})`, cls:'text-green-400', always:false,needTerr:true,needOwn:true},
                 {a:'create',  icon:'➕',  label:'Создать гос.',  cls:'text-yellow-400',always:false,needTerr:false,needEmpty:true,needNoSettlement:true},
                 {a:'diplo',   icon:'🌐',  label:'Дипломатия',    cls:'text-blue-400',  always:false,needTerr:true,needOther:true},
                 {a:'capture', icon:'⚔️', label:'Захватить',     cls:'text-red-400',   always:false,needTerr:true,needOther:true},
@@ -1846,6 +1964,7 @@ export default function MapPage() {
                           <span className="text-xs font-black text-zinc-400 w-5">{idx + 1}.</span>
                           <span className="w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: p.color }} />
                           <span className="text-sm font-bold text-white">{p.name}</span>
+                          {p.is_bot && <span className="text-[9px] bg-sky-700 text-sky-100 px-1.5 rounded">🤖</span>}
                           {isW && <span className="text-xs">👑</span>}
                         </div>
                         <div className="text-xs font-mono text-zinc-300">

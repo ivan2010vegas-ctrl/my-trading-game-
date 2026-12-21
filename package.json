@@ -31,7 +31,14 @@
     "economy-sb": "node scripts/economy-smallbusiness.mjs",
     "economy-search": "node scripts/economy-search.mjs",
     "economy-tune": "node scripts/economy-tune.mjs",
-    "test-trade": "node scripts/test-trade.mjs"
+    "test-trade": "node scripts/test-trade.mjs",
+    "audit:contract": "node scripts/audit-contract.mjs",
+    "audit:map": "node scripts/audit-map.mjs",
+    "audit:market": "node scripts/audit-market.mjs",
+    "audit:social": "node scripts/audit-social.mjs",
+    "test-admin": "node scripts/test-admin-login.mjs",
+    "test-economy-tick": "node scripts/test-economy-tick.mjs",
+    "test-bots": "node scripts/test-bots.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.95.3",
