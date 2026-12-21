@@ -276,6 +276,78 @@ export default function MapPage() {
 
   // Добавляем ref для контейнера карты
   const mapContainerRef = useRef<HTMLDivElement>(null)
+
+  // E-26: карта НЕ уменьшается — её двигают и приближают двумя пальцами.
+  // Один палец/мышь — панорамирование, два пальца — зум, клик без движения — меню гекса.
+  const [view, setView] = useState({ s: 1, x: 0, y: 0 })
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map())
+  const gestureRef = useRef({ mode: 'none' as 'none' | 'pan' | 'pinch', dist: 0, scale: 1, cx: 0, cy: 0, tx: 0, ty: 0, moved: false })
+  const lastGestureAt = useRef(0)
+  const clampScale = (s: number) => Math.min(3, Math.max(0.4, s))
+
+  useEffect(() => {
+    // на телефоне стартуем чуть отдалённо, чтобы карту было видно целиком
+    if (typeof window !== 'undefined' && window.innerWidth < 720) setView({ s: 0.55, x: 0, y: 0 })
+  }, [])
+
+  const mapPointerDown = (e: React.PointerEvent) => {
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    const g = gestureRef.current
+    const pts = [...pointersRef.current.values()]
+    if (pts.length === 2) {
+      g.mode = 'pinch'
+      g.dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1
+      g.scale = view.s
+      g.cx = (pts[0].x + pts[1].x) / 2
+      g.cy = (pts[0].y + pts[1].y) / 2
+      g.tx = view.x; g.ty = view.y
+      g.moved = true
+    } else if (pts.length === 1) {
+      g.mode = 'pan'
+      g.cx = e.clientX; g.cy = e.clientY
+      g.tx = view.x; g.ty = view.y
+      g.moved = false
+    }
+  }
+
+  const mapPointerMove = (e: React.PointerEvent) => {
+    if (!pointersRef.current.has(e.pointerId)) return
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+    const g = gestureRef.current
+    const pts = [...pointersRef.current.values()]
+    if (g.mode === 'pinch' && pts.length >= 2) {
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1
+      const s = clampScale(g.scale * (dist / g.dist))
+      const mx = (pts[0].x + pts[1].x) / 2, my = (pts[0].y + pts[1].y) / 2
+      setView({ s, x: g.tx + (mx - g.cx), y: g.ty + (my - g.cy) })
+      g.moved = true
+      lastGestureAt.current = Date.now()
+    } else if (g.mode === 'pan' && pts.length === 1) {
+      const dx = e.clientX - g.cx, dy = e.clientY - g.cy
+      if (Math.abs(dx) > 6 || Math.abs(dy) > 6) g.moved = true
+      if (g.moved) {
+        setView(v => ({ ...v, x: g.tx + dx, y: g.ty + dy }))
+        lastGestureAt.current = Date.now()
+      }
+    }
+  }
+
+  const mapPointerUp = (e: React.PointerEvent) => {
+    pointersRef.current.delete(e.pointerId)
+    const g = gestureRef.current
+    if (g.moved) lastGestureAt.current = Date.now()
+    const pts = [...pointersRef.current.values()]
+    if (pts.length === 1) {
+      g.mode = 'pan'
+      g.cx = pts[0].x; g.cy = pts[0].y
+      g.tx = view.x; g.ty = view.y
+      g.moved = false
+    } else if (pts.length === 0) {
+      g.mode = 'none'; g.moved = false
+    }
+  }
+
+  const zoomBy = (delta: number) => setView(v => ({ ...v, s: clampScale(v.s + delta) }))
   // Таймеры анимации городов — чтобы очищать их при размонтировании
   const cityTimers = useRef<ReturnType<typeof setTimeout>[]>([])
 
@@ -774,7 +846,10 @@ export default function MapPage() {
   useEffect(() => {
     const started = gameSession?.started_at ? new Date(gameSession.started_at).getTime() : null
     if (!started || gameSession?.status !== 'active') { setRoundLeft(null); return }
-    const endsAt = started + ROUND_DURATION * 1000
+    // E-25: длительность задаётся при создании комнаты (round_seconds);
+    // ROUND_DURATION — запасной вариант для старых комнат и оффлайна.
+    const roundSec = Number(gameSession?.round_seconds) || ROUND_DURATION
+    const endsAt = started + roundSec * 1000
     const tick = () => setRoundLeft(Math.max(0, Math.ceil((endsAt - Date.now()) / 1000)))
     tick()
     const iv = setInterval(tick, 1000)
@@ -879,6 +954,8 @@ export default function MapPage() {
 
   const onHex = async (col:number,row:number,e:React.MouseEvent) => {
     e.stopPropagation()
+    // E-26: если только что был зум/панорамирование пальцем — это не клик по гексу
+    if (Date.now() - lastGestureAt.current < 350) return
     sfx.click()
     if (gameSession?.status === 'finished') {
       const terr = getT(col, row)
@@ -1456,22 +1533,57 @@ export default function MapPage() {
   const buildCategoryIds = (BUILDING_CATEGORIES as any)[buildTab]?.ids||[]
   const buildingsForTab  = buildingTypes.filter(b=>buildCategoryIds.includes(b.id)&&b.id!=='capital')
 
-  // ── Подсказка новичку (A-15): показываем ОДИН ближайший полезный шаг ──
+  // ── E-27: умная подсказка — один следующий полезный шаг с реальными числами.
+  //    Раньше было 5 статических фраз; теперь учитывает деньги, стабильность,
+  //    соседей, свободные слоты и время до конца матча.
   const startHint: string | null = (() => {
     if (!dispPlayer) return null
     const myTerrList = territories.filter(t => t.owner_id === dispPlayer.id)
+    const money = Number(dispPlayer.money || 0)
     if (myTerrList.length === 0)
-      return 'Кликните по свободной соте → «Создать гос.» (500$), чтобы основать государство.'
+      return money >= 500
+        ? 'Кликните по свободной соте → «Создать гос.» (500$) — это ваша столица.'
+        : 'На столицу нужно 500$, а в казне меньше. Откройте «Мои ресурсы» и нажмите «Собрать налоги» или подождите тик.'
     const myBuilds = buildings.filter(b => b.owner_id === dispPlayer.id && b.status === 'completed')
     if (myBuilds.length === 0)
-      return 'Пока на вашей земле нет зданий — добыча равна нулю. Кликните по своей соте → «Построить»: первое здание даёт стабильность 25% (добыча ×0.5), второе — 50% (×1).'
+      return 'На вашей земле нет зданий — добыча почти нулевая. Кликните по своей соте → «Построить» (например, «Малый бизнес»): 1 здание = стабильность 25% (добыча ×0.5), 2 здания = 50% (×1).'
     const has = (id: string) => myBuilds.some(b => b.building_type === id)
-    if ((dispPlayer.soldiers || 0) < 1 && !has('barracks'))
-      return 'Для расширения нужен 1 солдат. Постройте «Казарму» (Военная пром.) — она даёт +1.5 солдата в минуту.'
+    const stability = Math.max(...myTerrList.map(t => Number(t.stability) || 0))
+    const freeSlots = myTerrList.reduce((n, t) => n + Math.max(0, 6 - getBs(t.x, t.y).length), 0)
+    const soldiers = Number(dispPlayer.soldiers || 0)
+    const taxReserve = Number(dispPlayer.tax_reserve || 0)
+
+    // 1) конец матча близко — важнее казна, чем экспансия
+    if (roundLeft !== null && roundLeft <= 120)
+      return `До конца матча ${Math.floor(roundLeft / 60)}:${String(roundLeft % 60).padStart(2, '0')}. Побеждает самый богатый: соберите налоги${taxReserve >= 1 ? ` (в резерве $${Math.floor(taxReserve)})` : ''} и не тратьте казну на войну.`
+
+    // 2) налоги собрать — самый дешёвый шаг
+    if (taxReserve >= 50 && money < nextHexCost)
+      return `В резерве налог $${Math.floor(taxReserve)} — откройте «Мои ресурсы» и нажмите «Собрать налоги», иначе не хватит на следующий гекс ($${nextHexCost}).`
+
+    // 3) солдаты
+    if (soldiers < 1 && !has('barracks'))
+      return 'Для расширения нужен 1 солдат. Постройте «Казарму» (Военная промышленность) — она даёт +1.5 солдата в минуту.'
+    if (soldiers < 1)
+      return 'Казарма есть — солдат придёт со следующим тиком (примерно через минуту).'
+
+    // 4) стабильность: 2 здания = ×1
+    if (stability < 50 && freeSlots > 0)
+      return `Стабильность лучшего гекса ${Math.floor(stability)}% — добыча ×0.5. Постройте ещё здание (свободно ${freeSlots} мест): на 50% добыча удваивается.`
+
+    // 5) расширение
+    if (soldiers >= 1 && money >= nextHexCost)
+      return `Можно расшириться: клик по пустой соте в радиусе 2 → «Расширить» ($${nextHexCost} + 1 солдат).`
+
+    // 6) расширяться некуда/дорого — война или экономика
+    const enemyNear = myTerrList.some(t => territories.some(e =>
+      e.owner_id && e.owner_id !== dispPlayer.id && hexDistance(t.x, t.y, e.x, e.y) === 1))
+    if (enemyNear && soldiers >= 3 && money >= 800)
+      return 'Рядом чужой гекс. С 3 солдатами и 800$ его можно захватить: клик по гексу → «Захватить».'
+    if (money < nextHexCost && taxReserve < 1)
+      return `На следующий гекс нужно $${nextHexCost}, в казне $${Math.floor(money)}. Подождите тик или постройте малый бизнес — налог идёт в резерв.`
     if (has('small_business') && !has('factory') && (dispPlayer.details_reserve || 0) < 2)
       return 'Малому бизнесу нужны детали (2 ⚙️/мин), иначе налог не растёт. Постройте «Завод деталей» (Промышленность).'
-    if ((dispPlayer.tax_reserve || 0) >= 1)
-      return 'В казне накоплены налоги — откройте «Мои ресурсы» (кнопка с ресурсами вверху) и нажмите «Собрать налоги».'
     return null
   })()
 
@@ -1642,18 +1754,38 @@ export default function MapPage() {
           </div>
         )}
 
-        {/* Контейнер карты с идеальным центрированием через Flexbox */}
-        <div 
+        {/* E-26: карта в натуральную величину, двигается и приближается пальцами.
+            Раньше (F-07) она сжималась по ширине экрана — на телефоне становилась
+            мелкой; теперь зум/пан, как в обычных картах. */}
+        <div
           ref={mapContainerRef}
-          className="bg-[#12161c] border border-zinc-800 rounded-2xl p-2 sm:p-3 overflow-auto relative flex items-center justify-center"
+          onPointerDown={mapPointerDown}
+          onPointerMove={mapPointerMove}
+          onPointerUp={mapPointerUp}
+          onPointerCancel={mapPointerUp}
+          onPointerLeave={mapPointerUp}
+          style={{ touchAction: 'none' }}
+          className="bg-[#12161c] border border-zinc-800 rounded-2xl p-0 overflow-hidden relative flex items-center justify-center select-none"
         >
-          {/* F-07: карта масштабируется по ширине экрана (viewBox + width:100%).
-              Раньше у SVG был фиксированный размер ~1120 px и paddingTop:100px,
-              поэтому на телефоне карту приходилось возить пальцем. */}
+          {/* подсказка по жестам + кнопки зума */}
+          <div className="absolute top-2 left-2 z-10 flex items-center gap-1.5 pointer-events-none">
+            <span className="text-[9px] font-bold text-zinc-500 bg-black/60 px-2 py-1 rounded-lg">
+              🤏 два пальца — зум · один — двигать
+            </span>
+          </div>
+          <div className="absolute top-2 right-2 z-10 flex flex-col gap-1.5">
+            <button onClick={() => zoomBy(0.2)} aria-label="Приблизить"
+              className="w-9 h-9 rounded-xl bg-black/70 border border-zinc-700 text-white font-black hover:border-yellow-500">+</button>
+            <button onClick={() => zoomBy(-0.2)} aria-label="Отдалить"
+              className="w-9 h-9 rounded-xl bg-black/70 border border-zinc-700 text-white font-black hover:border-yellow-500">−</button>
+            <button onClick={() => setView({ s: 1, x: 0, y: 0 })} aria-label="Сбросить масштаб"
+              className="w-9 h-9 rounded-xl bg-black/70 border border-zinc-700 text-zinc-300 text-xs font-black hover:border-yellow-500">⤢</button>
+          </div>
+          <div style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.s})`, transformOrigin: '0 0', willChange: 'transform' }}>
           <svg
-            viewBox={`0 0 ${mapWidth} ${mapHeight}`}
-            preserveAspectRatio="xMidYMid meet"
-            style={{ display: 'block', width: '100%', height: 'auto', flexShrink: 0 }}
+            width={mapWidth}
+            height={mapHeight}
+            style={{ display: 'block', flexShrink: 0 }}
             onClick={e=>e.stopPropagation()}
           >
             <defs>
@@ -1744,6 +1876,7 @@ export default function MapPage() {
             {rocketAnim&&<RocketAnimation from={rocketAnim.from} to={rocketAnim.to} onDone={()=>setRocketAnim(null)}/>}
             {tankFireAnim&&<TankShellAnimation from={tankFireAnim.from} to={tankFireAnim.to} onDone={()=>setTankFireAnim(null)}/>}
           </svg>
+          </div>
 
           {rocketMode&&rocketTarget&&(
             <div className="absolute bottom-6 right-6 flex gap-3">

@@ -1,6 +1,7 @@
 'use client'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import Link from 'next/link'
 import { GOVERNMENT_TYPES, PRESET_COLORS } from '../map/constants'
 import { ensureAuth, getAuthError } from '@/lib/auth'
 import { supabase as sb } from '@/lib/supabase'
@@ -37,11 +38,19 @@ function NameColorForm({ playerName, setPlayerName, playerColor, setPlayerColor 
       </div>
       <div>
         <label className="text-[10px] font-black text-zinc-500 uppercase mb-2 block tracking-widest">Цвет государства</label>
-        <div className="grid grid-cols-5 gap-2">
+        {/* E-23: любой цвет, а не только пресеты — системный выбор цвета + палитра */}
+        <div className="flex flex-wrap gap-2 items-center">
           {PRESET_COLORS.map(c => (
             <button key={c} onClick={() => setPlayerColor(c)} style={{ backgroundColor: c }}
-              className={`h-10 rounded-xl border-4 transition-all hover:scale-110 ${playerColor === c ? 'border-white scale-110 shadow-lg shadow-white/20' : 'border-transparent'}`}/>
+              aria-label={`Цвет ${c}`}
+              className={`w-9 h-9 rounded-xl border-4 transition-all hover:scale-110 ${playerColor === c ? 'border-white scale-110 shadow-lg shadow-white/20' : 'border-transparent'}`}/>
           ))}
+          <label className="relative w-9 h-9 rounded-xl border-4 border-dashed border-zinc-600 hover:border-zinc-300 transition-all cursor-pointer flex items-center justify-center text-[13px]"
+            style={{ backgroundColor: playerColor }} title="Выбрать любой цвет">
+            <span className="text-black/60 drop-shadow">🎨</span>
+            <input type="color" value={playerColor} onChange={e => setPlayerColor(e.target.value)}
+              className="absolute inset-0 opacity-0 cursor-pointer" aria-label="Любой цвет" />
+          </label>
         </div>
         <div className="mt-2 flex items-center gap-2">
           <div className="w-6 h-6 rounded-full border-2 border-white/20" style={{ backgroundColor: playerColor }}/>
@@ -223,6 +232,13 @@ export default function LobbyPage() {
   const [playerColor, setPlayerColor] = useState(PRESET_COLORS[0])
   const [govType, setGovType] = useState('republic')
   const [joinCode, setJoinCode] = useState('')
+  // E-23: параметры комнаты при создании и пароль при входе
+  const [roomPrivate, setRoomPrivate] = useState(false)
+  const [roomPassword, setRoomPassword] = useState('')
+  const [maxPlayers, setMaxPlayers] = useState(4)
+  // E-25: длительность матча в минутах (5..180). По умолчанию — час.
+  const [roundMinutes, setRoundMinutes] = useState(60)
+  const [joinPassword, setJoinPassword] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [copied, setCopied] = useState(false)
@@ -452,6 +468,10 @@ export default function LobbyPage() {
 
   const createRoom = async () => {
     if (!playerName.trim()) { setError('Введите имя!'); return }
+    // E-23: закрытая комната требует пароль (сервер проверит ещё раз)
+    if (roomPrivate && roomPassword.trim().length < 4) {
+      setError('Пароль комнаты — минимум 4 символа'); return
+    }
     // E-14: без подтверждённого uid запрос уйдёт анонимно и сервер ответит
     // «Требуется вход в аккаунт» (код 42501) — раньше это выдавалось за RLS.
     const uid = authUid || await ensureAuth()
@@ -464,13 +484,17 @@ export default function LobbyPage() {
       p_name: playerName.trim(),
       p_color: playerColor,
       p_gov: govType,
+      p_private: roomPrivate,
+      p_password: roomPrivate ? roomPassword : null,
+      p_max_players: maxPlayers,
+      p_round_minutes: roundMinutes,
     })
 
     if (rpcErr || !(res as any)?.ok) {
       setError(
         rpcErr
           ? (/function|schema cache/i.test(rpcErr.message)
-              ? 'База не обновлена: запустите supabase-p0-complete.sql в Supabase SQL Editor.'
+              ? 'База не обновлена: запустите supabase-rooms-options.sql (на чистой базе — supabase-p0-complete.sql).'
               : isNetworkError(rpcErr)
                 ? 'Нет связи с сервером — проверьте интернет и нажмите «Создать» ещё раз'
                 : 'Ошибка создания комнаты: ' + describeDbError(rpcErr))
@@ -524,6 +548,7 @@ const joinRoom = async () => {
     p_name: playerName.trim(),
     p_color: playerColor,
     p_gov: govType,
+    p_password: joinPassword || null,
   })
 
   if (rpcErr) {
@@ -536,7 +561,7 @@ const joinRoom = async () => {
     }
     setError(
       /function|schema cache/i.test(rpcErr.message)
-        ? 'База не обновлена: запустите supabase-p0-complete.sql в Supabase SQL Editor.'
+        ? 'База не обновлена: запустите supabase-rooms-options.sql (на чистой базе — supabase-p0-complete.sql).'
         : 'Ошибка входа: ' + describeDbError(rpcErr)
     )
     setLoading(false)
@@ -547,8 +572,9 @@ const joinRoom = async () => {
     const reason = (res as any)?.reason
     setError(
       reason === 'not_found' ? 'Комната с таким кодом не найдена. Проверьте код.' :
+      reason === 'bad_password' ? 'Неверный пароль комнаты.' :
       reason === 'finished'  ? 'Эта партия уже завершена.' :
-      reason === 'room_full' ? 'Комната заполнена (максимум 4 игрока).' :
+      reason === 'room_full' ? 'Комната заполнена.' :
       'Не удалось войти в комнату.'
     )
     setLoading(false)
@@ -758,6 +784,11 @@ const joinRoom = async () => {
           <span className="text-zinc-500 text-sm ml-3 font-normal not-italic">Лобби</span>
         </h1>
         <div className="flex items-center gap-3">
+          {/* E-27: правила, политика и обратная связь — доступны с главного экрана */}
+          <Link href="/rules"
+            className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-zinc-700/50 text-zinc-500 hover:text-sky-400 transition-all">
+            📖 Правила
+          </Link>
           <button onClick={toggleMusic}
             className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-zinc-700/50 text-zinc-500 hover:text-yellow-400 transition-all">
             {musicOn ? '🔊 Музыка' : '🔇 Музыка'}
@@ -854,13 +885,17 @@ const joinRoom = async () => {
                     style={{ animationDelay: `${i * 45}ms` }}
                   >
                     <div>
-                      <p className="font-black text-white tracking-wider">{r.code}</p>
+                      <p className="font-black text-white tracking-wider">
+                        {r.code} {r.is_private && <span title="вход по паролю">🔒</span>}
+                      </p>
                       <p className="text-[11px] text-zinc-500">
                         {r.status === 'lobby' ? '⏳ Ожидание игроков' : '🎮 Игра идёт'}
+                        {r.is_private ? ' · по паролю' : ' · открытая'}
+                        {r.round_seconds ? ` · ⏱ ${Math.round(r.round_seconds / 60)} мин` : ''}
                       </p>
                     </div>
                     <div className="text-right">
-                      <p className="text-lg font-black text-yellow-500">{r.playerCount}</p>
+                      <p className="text-lg font-black text-yellow-500">{r.playerCount}<span className="text-xs text-zinc-500">/{r.max_players || 4}</span></p>
                       <p className="text-[9px] text-zinc-600 uppercase font-bold">игроков</p>
                     </div>
                   </button>
@@ -884,6 +919,60 @@ const joinRoom = async () => {
                 playerColor={playerColor} setPlayerColor={setPlayerColor}
               />
               <GovForm govType={govType} setGovType={setGovType} />
+
+              {/* E-23: параметры комнаты — открытая или по паролю, сколько игроков */}
+              <div className="bg-black/30 border border-zinc-700/60 rounded-2xl p-4 space-y-3">
+                <p className="text-[10px] font-black text-zinc-500 uppercase tracking-widest">Параметры комнаты</p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button onClick={() => setRoomPrivate(false)}
+                    className={`py-3 rounded-xl font-black text-xs uppercase transition-all border-2 ${!roomPrivate ? 'border-green-500 bg-green-500/10 text-green-300' : 'border-zinc-700 text-zinc-500'}`}>
+                    🌐 Открытая
+                  </button>
+                  <button onClick={() => setRoomPrivate(true)}
+                    className={`py-3 rounded-xl font-black text-xs uppercase transition-all border-2 ${roomPrivate ? 'border-amber-500 bg-amber-500/10 text-amber-300' : 'border-zinc-700 text-zinc-500'}`}>
+                    🔒 По паролю
+                  </button>
+                </div>
+                <p className="text-[10px] text-zinc-600 leading-relaxed">
+                  {roomPrivate
+                    ? 'Комната появится в списке, но войти сможет только тот, кто знает пароль.'
+                    : 'Комната видна всем в «Открытых комнатах», вход по коду без пароля.'}
+                </p>
+                {roomPrivate && (
+                  <input value={roomPassword} onChange={e => setRoomPassword(e.target.value)} maxLength={32}
+                    type="text" autoComplete="off" placeholder="Пароль комнаты (мин. 4 символа)"
+                    className="w-full bg-black/40 border border-amber-700/50 p-3 rounded-xl text-white font-bold outline-none focus:border-amber-500 placeholder:text-zinc-600"/>
+                )}
+                <div>
+                  <label className="text-[10px] font-black text-zinc-500 uppercase mb-1.5 block">Игроков в комнате</label>
+                  <div className="flex gap-2">
+                    {[2, 3, 4].map(n => (
+                      <button key={n} onClick={() => setMaxPlayers(n)}
+                        className={`flex-1 py-2.5 rounded-xl font-black text-sm transition-all border-2 ${maxPlayers === n ? 'border-yellow-500 bg-yellow-500/10 text-yellow-300' : 'border-zinc-700 text-zinc-500'}`}>
+                        {n}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* E-25: длительность матча — игра рассчитана на часы */}
+                <div>
+                  <label className="text-[10px] font-black text-zinc-500 uppercase mb-1.5 block">Длительность матча</label>
+                  <div className="flex gap-1.5 flex-wrap">
+                    {[10, 20, 30, 60, 120].map(m => (
+                      <button key={m} onClick={() => setRoundMinutes(m)}
+                        className={`flex-1 min-w-[56px] py-2.5 rounded-xl font-black text-xs transition-all border-2 ${roundMinutes === m ? 'border-emerald-500 bg-emerald-500/10 text-emerald-300' : 'border-zinc-700 text-zinc-500'}`}>
+                        {m < 60 ? `${m} мин` : `${m / 60} ч`}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[10px] text-zinc-600 mt-1.5 leading-relaxed">
+                    Оптимально <b className="text-zinc-400">30–60 минут</b>: за это время успевают появиться
+                    промышленность, танки и ракеты. Можно и 2 часа — матч идёт, пока не истечёт время.
+                  </p>
+                </div>
+              </div>
+
               {error && <div className="bg-red-900/30 p-3 rounded-xl text-red-400 text-sm">⚠️ {error}</div>}
               <button onClick={createRoom} disabled={loading}
                 className="w-full py-4 rounded-2xl font-black bg-gradient-to-r from-yellow-500 to-yellow-600 text-black disabled:opacity-50">
@@ -908,6 +997,13 @@ const joinRoom = async () => {
                 playerName={playerName} setPlayerName={setPlayerName}
                 playerColor={playerColor} setPlayerColor={setPlayerColor}
               />
+              {/* E-23: пароль нужен только для закрытых комнат; для открытых можно оставить пустым */}
+              <div>
+                <label className="text-[10px] font-black text-zinc-500 uppercase mb-2 block">Пароль комнаты</label>
+                <input value={joinPassword} onChange={e => setJoinPassword(e.target.value)} maxLength={32}
+                  type="text" autoComplete="off" placeholder="Если комната закрытая"
+                  className="w-full bg-black/30 border border-zinc-700 p-3 rounded-xl text-white font-bold outline-none focus:border-yellow-500 placeholder:text-zinc-600"/>
+              </div>
               {/* Форму правления спрашиваем только у новых игроков */}
               {!returningPlayer && <GovForm govType={govType} setGovType={setGovType} />}
               <div className="bg-blue-900/20 border border-blue-700/40 rounded-xl p-3 text-[11px] text-blue-300">

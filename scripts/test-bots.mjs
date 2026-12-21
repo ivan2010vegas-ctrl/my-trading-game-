@@ -50,10 +50,9 @@ const main = async () => {
   // второй человек + ещё два бота = 4
   await B.rpc('join_game_room', { p_code: room.session.code, p_name: 'БОТ-ГОСТ' })
   const b2 = await A.rpc('add_bot', { p_session_id: sid })
+  is(b2.data?.ok === true, 'второй бот занял четвёртый слот', JSON.stringify(b2.data))
   const b3 = await A.rpc('add_bot', { p_session_id: sid })
-  is(b2.data?.ok === true && b3.data?.ok === true, 'всего 2 бота и 2 человека')
-  const b4 = await A.rpc('add_bot', { p_session_id: sid })
-  is(b4.data?.reason === 'room_full', 'пятый игрок (бот) не пускается', JSON.stringify(b4.data))
+  is(b3.data?.reason === 'room_full', 'пятый игрок (бот) не пускается', JSON.stringify(b3.data))
 
   const { data: pls } = await A.from('players').select('id,name,is_bot').eq('game_session_id', sid)
   is((pls || []).length === 4, 'в комнате ровно 4 игрока', String(pls?.length))

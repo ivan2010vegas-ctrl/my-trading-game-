@@ -44,6 +44,7 @@ export function MapHeader({
           <h1 className="text-yellow-500 font-black text-xl italic">🗺️ КАРТА</h1>
           <Link href="/market" className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-zinc-700 text-zinc-500 hover:text-yellow-500 hover:border-yellow-500 transition-all">← Биржа</Link>
           <Link href="/trade" className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-amber-700/50 text-amber-500 hover:text-amber-400 hover:border-amber-500 transition-all">🔄 Рынок ресурсов</Link>
+          <Link href="/rules" className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-zinc-700 text-zinc-500 hover:text-sky-400 hover:border-sky-500 transition-all">📖 Правила</Link>
           {isAdmin && (
             <Link href="/admin" className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-zinc-700 text-zinc-500 hover:text-red-400 hover:border-red-400 transition-all">⚙ Админ</Link>
           )}

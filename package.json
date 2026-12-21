@@ -38,7 +38,8 @@
     "audit:social": "node scripts/audit-social.mjs",
     "test-admin": "node scripts/test-admin-login.mjs",
     "test-economy-tick": "node scripts/test-economy-tick.mjs",
-    "test-bots": "node scripts/test-bots.mjs"
+    "test-bots": "node scripts/test-bots.mjs",
+    "test-rooms": "node scripts/test-room-options.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.95.3",

@@ -1,16 +1,21 @@
 -- ============================================================
---  ОПЦИЯ: РАУНД 20 МИНУТ ВМЕСТО 10 (по желанию владельца)
+--  NEXUS — ДЛИТЕЛЬНОСТЬ МАТЧА (E-25)
 --
---  Зачем: при цене военных заводов и текущей добыче танки/ракеты не
---  успевают появиться за 600 секунд (см. заметку в AUDIT_TODO.md).
---  Этот файл меняет ТОЛЬКО длительность раунда: 600 → 1200 секунд.
---  Экономика, цены и производство остаются прежними.
+--  Раньше раунд был ЖЁСТКО 600 секунд (10 минут) и это было зашито в
+--  run_economy_tick. Теперь длительность задаёт хост при создании комнаты:
+--  game_sessions.round_seconds + параметр p_round_minutes (5..180 минут,
+--  по умолчанию 60). Тик завершает партию ровно по этому времени.
 --
---  Не запускайте, если не хотите менять правила: файл не является
---  частью обязательных миграций.
+--  Рекомендация в интерфейсе: 30–60 минут (игра рассчитана на часы/дни,
+--  за 10 минут армия и промышленность просто не успевали появиться).
 --
 --  ЗАПУСК: Supabase → SQL Editor → Run. Идемпотентно.
 -- ============================================================
+
+alter table public.game_sessions add column if not exists round_seconds int not null default 3600;
+
+-- расширяем create_game_room (6 → 7 параметров)
+drop function if exists public.create_game_room(text, text, text, boolean, text, int);
 
 create or replace function public.run_economy_tick(p_session uuid)
 returns jsonb
@@ -61,6 +66,7 @@ declare
   v_mfact_cnt int;
 
   v_started timestamptz;                                 -- C-09
+  v_round   int;                                         -- E-25: длина раунда из комнаты
   v_winner uuid;
   n record;
 
@@ -82,13 +88,14 @@ begin
 
   perform set_config('nexus.trusted', 'on', true);
 
-  -- C-09: через 1200 секунд (20 минут) после старта раунд завершается —
-  -- побеждает игрок с максимальной казной (money + tax_reserve)
-  select started_at into v_started
+  -- C-09 / E-25: раунд длится столько, сколько задал хост при создании комнаты
+  -- (game_sessions.round_seconds; по умолчанию 60 минут). Побеждает игрок
+  -- с максимальной казной (money + tax_reserve).
+  select started_at, greatest(60, coalesce(round_seconds, 3600)) into v_started, v_round
     from public.game_sessions
    where id = p_session;
 
-  if coalesce(v_started, v_now) + interval '1200 seconds' <= v_now then
+  if coalesce(v_started, v_now) + make_interval(secs => greatest(60, coalesce(v_round, 3600))) <= v_now then
     select p.id into v_winner
       from public.players p
      where p.game_session_id = p_session
@@ -422,14 +429,143 @@ begin
 end;
 $$;
 
-revoke execute on function public.run_economy_tick(uuid) from public, anon;
+create or replace function public.create_game_room(
+  p_name        text,
+  p_color       text    default '#ef4444',
+  p_gov         text    default 'republic',
+  p_private     boolean default false,
+  p_password    text    default null,
+  p_max_players int     default 4,
+  p_round_minutes int   default 60
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_uid   uuid := auth.uid();
+  v_chars constant text := 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  v_code  text;
+  v_sess  public.game_sessions;
+  v_pl    public.players;
+  v_try   int := 0;
+  i       int;
+  v_color text;
+  v_max   int;
+  v_hash  text;
+  v_round int;
+begin
+  if v_uid is null then
+    raise exception 'Требуется вход в аккаунт' using errcode = '42501';
+  end if;
+  if nullif(trim(p_name), '') is null then
+    return jsonb_build_object('ok', false, 'reason', 'empty_name');
+  end if;
 
--- Длительность раунда на клиенте (ROUND_DURATION в app/map/constants.ts)
--- должна совпадать: поменяйте 600 на 1200 и задеплойте клиент.
+  -- E-23: цвет принимаем только в формате #rgb/#rrggbb (иначе дефолт)
+  v_color := lower(trim(coalesce(p_color, '')));
+  if v_color !~ '^#[0-9a-f]{6}' and v_color !~ '^#[0-9a-f]{3}' then
+    v_color := '#ef4444';
+  end if;
+
+  -- E-23: игроков в комнате 2..4
+  v_max := least(4, greatest(2, coalesce(p_max_players, 4)));
+
+  -- E-25: длительность матча 5..180 минут (по умолчанию 60)
+  v_round := least(180, greatest(5, coalesce(p_round_minutes, 60))) * 60;
+
+  -- E-23: закрытая комната требует пароль (минимум 4 символа), хэш — bcrypt
+  if coalesce(p_private, false) then
+    if length(coalesce(p_password, '')) < 4 then
+      return jsonb_build_object('ok', false, 'reason', 'bad_password');
+    end if;
+    v_hash := extensions.crypt(p_password, extensions.gen_salt('bf'));
+  end if;
+
+  perform set_config('nexus.trusted', 'on', true);
+
+  loop
+    v_try := v_try + 1;
+    v_code := '';
+    for i in 1..6 loop
+      v_code := v_code || substr(v_chars, 1 + floor(random() * length(v_chars))::int, 1);
+    end loop;
+    begin
+      insert into public.game_sessions (code, status, is_private, join_password_hash, max_players, round_seconds)
+      values (v_code, 'lobby', coalesce(p_private, false), v_hash, v_max, v_round)
+      returning * into v_sess;
+      exit;
+    exception when unique_violation then
+      if v_try >= 10 then raise; end if;
+    end;
+  end loop;
+
+  insert into public.players (
+    name, color, government_type, game_session_id, owner_user_id,
+    is_active, money, bricks_reserve, steel_reserve, energy_reserve,
+    population, stability, avatar, is_admin
+  ) values (
+    left(trim(p_name), 20),
+    v_color,
+    coalesce(nullif(trim(p_gov), ''), 'republic'),
+    v_sess.id, v_uid,
+    true, 15000, 800, 600, 600,
+    10, 100, '🏛️', false
+  )
+  returning * into v_pl;
+
+  update public.game_sessions
+     set host_id = v_pl.id
+   where id = v_sess.id
+  returning * into v_sess;
+
+  return jsonb_build_object(
+    'ok', true,
+    'session', to_jsonb(v_sess),
+    'player',  to_jsonb(v_pl)
+  );
+end;
+$$;
+
+-- ── Список комнат: длительность (E-25) ─────────────────────
+create or replace function public.lobby_rooms()
+returns jsonb
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select coalesce(jsonb_agg(row_to_json(x)::jsonb), '[]'::jsonb)
+    from (
+      select s.id, s.code, s.status, s.created_at,
+             coalesce(s.is_private, false)     as is_private,
+             coalesce(s.max_players, 4)        as max_players,
+             coalesce(s.round_seconds, 3600)   as round_seconds,
+             (select count(*) from public.players p where p.game_session_id = s.id) as players
+        from public.game_sessions s
+       where s.status in ('lobby', 'active')
+       order by s.created_at desc
+       limit 30
+    ) x;
+$$;
+
+revoke execute on function public.lobby_rooms() from public, anon;
+grant  execute on function public.lobby_rooms() to authenticated;
+
+
+revoke execute on function public.create_game_room(text, text, text, boolean, text, int, int) from public, anon;
+grant  execute on function public.create_game_room(text, text, text, boolean, text, int, int) to authenticated;
 
 notify pgrst, 'reload schema';
 
 select
+  (select count(*) from information_schema.columns
+    where table_schema = 'public' and table_name = 'game_sessions'
+      and column_name = 'round_seconds')                                      as "колонка round_seconds (нужно 1)",
   (select count(*) from pg_proc
     where pronamespace = 'public'::regnamespace and proname = 'run_economy_tick'
-      and prosrc like '%1200 seconds%')                            as "раунд 20 минут (нужно 1)";
+      and prosrc like '%round_seconds%')                                      as "тик учитывает длительность (нужно 1)",
+  (select count(*) from pg_proc
+    where pronamespace = 'public'::regnamespace and proname = 'create_game_room'
+      and pronargs = 7)                                                       as "create_game_room 7 параметров (нужно 1)";
