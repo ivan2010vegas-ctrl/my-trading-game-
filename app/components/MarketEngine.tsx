@@ -24,7 +24,8 @@ export default function MarketEngine() {
 
       const sessionId = localStorage.getItem('gameSessionId')
       const profileId = localStorage.getItem('selectedPlayerId')
-      if (!sessionId && !profileId) return
+      const mapPlayerId = localStorage.getItem('mapPlayerId')
+      if (!sessionId && !profileId && !mapPlayerId) return
 
       busy.current = true
       try {
@@ -48,10 +49,10 @@ export default function MarketEngine() {
       }
     }
 
-    // D-09: run_market_ticks идемпотентен (сервер сам решает, прошёл ли период по try_lock),
-    // но опрашивать его каждые 12 с с каждого клиента незачем — раз в минуту (тики 25/25/55 с).
-    const first = setTimeout(tick, 6000)
-    const iv = setInterval(tick, 60_000)
+    // D-09: run_market_ticks идемпотентен (сервер сам решает, прошёл ли период по try_lock: 25/25/55 с).
+    // Опрашиваем раз в 25 с, чтобы тики сырья и акций (25 с) не задерживались при одном игроке онлайн.
+    const first = setTimeout(tick, 5000)
+    const iv = setInterval(tick, 25_000)
 
     return () => { stopped = true; clearTimeout(first); clearInterval(iv) }
   }, [])

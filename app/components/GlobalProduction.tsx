@@ -17,16 +17,30 @@ import { ensureAuth } from '@/lib/auth'
 export default function GlobalProduction() {
   const busy = useRef(false)
   const finishedSessionRef = useRef<string | null>(null)
+  const lastRequestEventAt = useRef(0)
 
   useEffect(() => {
     let stopped = false
+
+    const emitTickEvent = (detail: {
+      ok: boolean
+      reason?: string | null
+      nextIn?: number | null
+      ts: number
+      data?: any
+    }) => {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('nexus:economy-tick', { detail }))
+      }
+    }
 
     const tick = async () => {
       if (busy.current || stopped) return
 
       const sessionId = localStorage.getItem('gameSessionId')
-      if (!sessionId) return
-      if (finishedSessionRef.current === sessionId) return
+      const mapPlayerId = localStorage.getItem('mapPlayerId')
+      if (!sessionId && !mapPlayerId) return
+      if (sessionId && finishedSessionRef.current === sessionId) return
 
       busy.current = true
       try {
@@ -36,7 +50,8 @@ export default function GlobalProduction() {
         if (!uid) return
 
         // Передаём текущую комнату (сервер проверит членство и что статус = 'active').
-        let { data, error } = await supabase.rpc('run_my_economy_tick', { p_session_id: sessionId })
+        const rpcArgs = sessionId ? { p_session_id: sessionId } : {}
+        let { data, error } = await supabase.rpc('run_my_economy_tick', rpcArgs)
         if (error && /function|schema cache/i.test(error.message)) {
           // Обратная совместимость со старой 0-аргументной сигнатурой до применения миграции
           const fallback = await supabase.rpc('run_my_economy_tick')
@@ -51,11 +66,24 @@ export default function GlobalProduction() {
             console.error('run_my_economy_tick error:', error)
           }
         } else if (data) {
-          const reason = (data as any).reason
-          if (reason === 'session_finished') {
-            finishedSessionRef.current = sessionId
-          } else if ((data as any).ok) {
+          const res = data as any
+          const reason: string | undefined = res.reason
+          const nextIn: number | null = typeof res.next_in === 'number' ? res.next_in : null
+          const now = Date.now()
+
+          if (reason === 'session_finished' || reason === 'round_finished') {
+            if (sessionId) finishedSessionRef.current = sessionId
+            emitTickEvent({ ok: false, reason, nextIn: 0, ts: now, data: res })
+          } else if (res.ok) {
+            try { sessionStorage.setItem('nexusLastTickAt', String(now)) } catch {}
+            emitTickEvent({ ok: true, reason: null, nextIn: nextIn ?? 60, ts: now, data: res })
             console.debug('Экономический тик выполнен:', data)
+          } else if (reason === 'too_soon') {
+            if (nextIn !== null && nextIn > 0) {
+              const approxLast = now - Math.max(0, 60 - nextIn) * 1000
+              try { sessionStorage.setItem('nexusLastTickAt', String(approxLast)) } catch {}
+            }
+            emitTickEvent({ ok: false, reason: 'too_soon', nextIn, ts: now, data: res })
           }
         }
       } catch (e) {
@@ -65,13 +93,26 @@ export default function GlobalProduction() {
       }
     }
 
-    // Первый вызов — с небольшой задержкой, чтобы не мешать загрузке
-    const first = setTimeout(tick, 4000)
-    // Проверяем каждые 20 секунд. Частота не важна: база сама решает,
-    // прошла ли минута — лишние вызовы просто выходят.
-    const iv = setInterval(tick, 20_000)
+    const onRequestTick = () => {
+      const now = Date.now()
+      if (now - lastRequestEventAt.current < 5000) return
+      lastRequestEventAt.current = now
+      tick()
+    }
 
-    return () => { stopped = true; clearTimeout(first); clearInterval(iv) }
+    window.addEventListener('nexus:request-economy-tick', onRequestTick)
+
+    // Первый вызов — с небольшой задержкой, чтобы не мешать загрузке
+    const first = setTimeout(tick, 2500)
+    // Проверяем каждые 15 секунд + мгновенно по событию от таймера карты.
+    const iv = setInterval(tick, 15_000)
+
+    return () => {
+      stopped = true
+      window.removeEventListener('nexus:request-economy-tick', onRequestTick)
+      clearTimeout(first)
+      clearInterval(iv)
+    }
   }, [])
 
   return null

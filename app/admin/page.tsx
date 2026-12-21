@@ -15,6 +15,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import { supabase } from '@/lib/supabase'
+import { callRpc } from '@/lib/dbw'
 import { confirmDialog, promptDialog } from '../components/Notifications'
 
 const SIZE = 36
@@ -77,7 +78,9 @@ const MODS_CONFIG = [
 ]
 
 type Tab = 'players' | 'stocks' | 'territories' | 'map' | 'sessions'
-type AccessState = 'checking' | 'granted' | 'denied' | 'error'
+// 'locked' — вход не выполнен: показываем форму пароля (E-15).
+// 'denied' остаётся для случая «сервер отказал уже во время работы».
+type AccessState = 'checking' | 'granted' | 'locked' | 'denied' | 'error'
 
 /** Размер страницы: заметно больше 1000, но с запасом под лимит PostgREST на один ответ */
 const PAGE = 1000
@@ -103,6 +106,10 @@ export default function AdminPanel() {
   const [isAdmin, setIsAdmin]         = useState<boolean | null>(null)
   const [accessState, setAccessState] = useState<AccessState>('checking')
   const [accessError, setAccessError] = useState('')
+  // E-15: вход в админку по паролю (проверяется на сервере, см. supabase-admin-login.sql)
+  const [password, setPassword]       = useState('')
+  const [loginBusy, setLoginBusy]     = useState(false)
+  const [loginError, setLoginError]   = useState('')
   const [selectedSessionId, setSelectedSessionId] = useState<string>('')
   const [editingStock, setEditingStock]   = useState<any>(null)
   const [loading, setLoading]             = useState(true)
@@ -126,6 +133,71 @@ export default function AdminPanel() {
   }
   useEffect(() => () => { if (toastRef.current) clearTimeout(toastRef.current); if (reloadRef.current) clearTimeout(reloadRef.current) }, [])
 
+  /**
+   * E-15: вход по паролю. Пароль проверяет функция admin_login на сервере
+   * (в браузере его нет). При успехе сервер добавляет ТЕКУЩИЙ аккаунт в
+   * таблицу admins, после чего обычные админ-проверки начинают работать.
+   */
+  const submitPassword = async () => {
+    if (loginBusy) return
+    setLoginError('')
+    if (!password.trim()) { setLoginError('Введите пароль'); return }
+    setLoginBusy(true)
+    try {
+      const { data, error } = await callRpc('admin_login', { p_password: password })
+      if (error) {
+        // Функции нет в базе — миграция не применена
+        if (/PGRST202|Could not find the function|schema cache/i.test(String(error.message || ''))) {
+          setLoginError('База не обновлена: запустите supabase-admin-login.sql в Supabase SQL Editor и повторите.')
+        } else if (/JWT|jwt|session|no api key|Требуется вход|permission denied for function/i.test(String(error.message || ''))) {
+          setLoginError('Сессия входа не подтвердилась — обновите страницу (F5) и повторите.')
+        } else {
+          setLoginError(describeAdminError(error))
+        }
+        return
+      }
+      const res = data as { ok?: boolean; reason?: string } | null
+      if (!res?.ok) {
+        setLoginError(
+          res?.reason === 'bad_password'       ? 'Неверный пароль' :
+          res?.reason === 'too_many_attempts'  ? 'Слишком много попыток — подождите 10 минут' :
+          res?.reason === 'no_password_set'    ? 'Пароль не задан в базе: запустите supabase-admin-login.sql' :
+          res?.reason === 'no_auth'            ? 'Сессия входа не подтвердилась — обновите страницу (F5)' :
+          'Не удалось войти'
+        )
+        return
+      }
+      setPassword('')
+      showToast('🔓 Добро пожаловать, админ')
+      // Перечитываем данные: is_admin теперь true → accessState = 'granted'
+      setAccessState('checking')
+      await fetchData(selectedSessionId)
+    } catch (e: any) {
+      setLoginError(describeAdminError(e))
+    } finally {
+      setLoginBusy(false)
+    }
+  }
+
+  /** E-15: снять права админа с этого аккаунта и вернуться к экрану пароля */
+  const logoutAdmin = async () => {
+    const ok = await confirmDialog({
+      title: 'Выйти из админки',
+      message: 'Снять права администратора с этого аккаунта? Понадобится пароль, чтобы войти снова.',
+      confirmText: 'Выйти',
+      danger: true,
+    })
+    if (!ok) return
+    const { error } = await callRpc('admin_logout')
+    if (error) { showToast('❌ ' + describeAdminError(error)); return }
+    setIsAdmin(false)
+    setPlayers([]); setTerritories([]); setStocks([]); setSessions([])
+    setAccessState('locked')
+    setPassword('')
+    setLoginError('')
+    showToast('🔒 Вы вышли из админки')
+  }
+
   /** Загрузить все страницы выборки (обход лимита PostgREST 1000 строк) */
   const fetchAllPages = async (build: (from: number, to: number) => PromiseLike<{ data: any[] | null; error: any }>) => {
     const all: any[] = []
@@ -145,7 +217,7 @@ export default function AdminPanel() {
     if (!opts?.silent) setLoading(true)
     try {
       // Проверяем права серверной функцией (не по флагу в React!)
-      const { data: adminFlag, error: adminErr } = await supabase.rpc('is_admin')
+      const { data: adminFlag, error: adminErr } = await callRpc('is_admin')
       if (adminErr) {
         console.error('is_admin:', adminErr.message)
         setAccessError(describeAdminError(adminErr))
@@ -154,7 +226,8 @@ export default function AdminPanel() {
         return
       }
       if (adminFlag !== true) {
-        setAccessState('denied')
+        // E-15: не админ — не тупик, а экран входа по паролю
+        setAccessState('locked')
         setIsAdmin(false)
         return
       }
@@ -378,6 +451,61 @@ export default function AdminPanel() {
 
   // Сервер ответил «вы не админ» — только теперь заглушка. Данные даже не запрашивались,
   // а любые админ-операции сервер отклонит в любом случае.
+  // E-15: но сначала предлагаем войти по паролю — это и есть вход в админку.
+  if (accessState === 'locked') return (
+    <div className="min-h-screen bg-[#0a0a0c] flex items-center justify-center p-6">
+      <div className="w-full max-w-sm bg-[#121217] border border-zinc-800 rounded-[28px] p-8">
+        <div className="text-center mb-7">
+          <p className="text-5xl mb-4">🔐</p>
+          <h1 className="text-2xl font-black italic text-white uppercase">
+            Nexus <span className="text-red-600">Admin</span>
+          </h1>
+          <p className="text-zinc-500 text-xs mt-2">Вход только по паролю администратора</p>
+        </div>
+
+        <form onSubmit={e => { e.preventDefault(); submitPassword() }} className="space-y-4">
+          <div>
+            <label htmlFor="admin-password"
+              className="text-[10px] font-black text-zinc-500 uppercase tracking-widest block mb-2">
+              Пароль
+            </label>
+            <input
+              id="admin-password"
+              type="password"
+              value={password}
+              onChange={e => { setPassword(e.target.value); setLoginError('') }}
+              placeholder="••••••"
+              autoComplete="current-password"
+              autoFocus
+              className="w-full bg-black/40 border border-zinc-700 p-4 rounded-2xl text-white font-black text-lg text-center tracking-[0.3em] outline-none focus:border-red-500 transition-all placeholder:text-zinc-700"
+            />
+          </div>
+
+          {loginError && (
+            <div className="bg-red-900/30 border border-red-700/40 rounded-xl p-3 text-red-300 text-xs">
+              ⚠️ {loginError}
+            </div>
+          )}
+
+          <button type="submit" disabled={loginBusy}
+            className="w-full py-4 rounded-2xl font-black text-black bg-gradient-to-r from-red-500 to-red-600 hover:from-red-400 hover:to-red-500 disabled:opacity-50 transition-all">
+            {loginBusy ? '⏳ Проверяем…' : '🔓 Войти'}
+          </button>
+        </form>
+
+        <div className="mt-6 text-center space-y-2">
+          <Link href="/" className="text-[10px] font-black uppercase text-zinc-600 hover:text-zinc-400 transition-all">
+            ← Вернуться в игру
+          </Link>
+          <p className="text-[10px] text-zinc-700 leading-relaxed">
+            Пароль хранится в базе (bcrypt), не в браузере. Права получает текущий аккаунт —
+            на другом устройстве просто введите пароль снова.
+          </p>
+        </div>
+      </div>
+    </div>
+  )
+
   if (accessState === 'denied' || isAdmin !== true) return (
     <div className="h-screen bg-[#0a0a0c] flex items-center justify-center p-6">
       <div className="text-center max-w-md">
@@ -386,9 +514,16 @@ export default function AdminPanel() {
         <p className="text-zinc-500 text-sm mb-6">
           Эта страница доступна только администраторам игры.
         </p>
-        <Link href="/" className="inline-block bg-yellow-500 text-black px-6 py-3 rounded-xl font-black hover:bg-yellow-400 transition-all">
-          ← Вернуться в игру
-        </Link>
+        <div className="flex items-center justify-center gap-3 flex-wrap">
+          {/* E-15: возврат к экрану пароля (например, если права только что сняли) */}
+          <button onClick={() => { setAccessState('locked'); setLoginError(''); setPassword('') }}
+            className="bg-red-600 text-white px-6 py-3 rounded-xl font-black hover:bg-red-500 transition-all">
+            🔐 Ввести пароль
+          </button>
+          <Link href="/" className="inline-block bg-yellow-500 text-black px-6 py-3 rounded-xl font-black hover:bg-yellow-400 transition-all">
+            ← Вернуться в игру
+          </Link>
+        </div>
       </div>
     </div>
   )
@@ -447,6 +582,11 @@ export default function AdminPanel() {
             <Link href="/lobby" className="text-[10px] font-black uppercase px-4 py-2 rounded-xl border border-zinc-700 text-zinc-400 hover:text-green-400 hover:border-green-400 transition-all">
               🎮 Лобби
             </Link>
+            {/* E-15: снять права админа с этого аккаунта и вернуться к экрану пароля */}
+            <button onClick={logoutAdmin}
+              className="text-[10px] font-black uppercase px-4 py-2 rounded-xl border border-red-900/60 text-red-500/80 hover:text-red-400 hover:border-red-600 transition-all">
+              🔒 Выйти
+            </button>
           </div>
         </div>
       </header>

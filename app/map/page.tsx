@@ -385,9 +385,11 @@ export default function MapPage() {
     const [{ data:t },{ data:p },{ data:b },{ data:hr },{ data:dip },{ data:mt },{ data:terrData },{ data:costs },{ data:sess }] = await Promise.all([
       roomQuery('territories'),
       playersQuery,
-      sb.from('buildings').select('*').neq('status','destroyed').match(sid ? { session_id: sid } : {}),
+      roomQuery('buildings').neq('status','destroyed'),
       roomQuery('hex_resources'),
-      roomQuery('diplomacy'),
+      // В таблице diplomacy НЕТ колонки session_id (изоляция обеспечивается серверной RLS-политикой diplomacy_read_room).
+      // Попытка фильтровать её по session_id вызывала HTTP 400 при каждом fetchAll().
+      sb.from('diplomacy').select('*'),
       roomQuery('map_tanks'),
       roomQuery('map_terrain'),
       sb.from('building_costs').select('*'),
@@ -421,10 +423,15 @@ export default function MapPage() {
     const savedId = localStorage.getItem('mapPlayerId')
     if (!savedId) { window.location.href = '/lobby'; return }
 
+    let disposed = false
+    let activeChannel: ReturnType<typeof sb.channel> | null = null
+
     // A-17: Сначала дожидаемся входа в Auth, а при сетевой ошибке НЕ стираем localStorage!
     ;(async () => {
       await ensureAuth()
+      if (disposed) return
       const { data, error } = await sb.from('players').select('*').eq('id', savedId).maybeSingle()
+      if (disposed) return
       if (error) {
         console.error('Ошибка загрузки государства:', error)
         toast.warning('Временный сбой связи с сервером. Ваше государство сохранено — обновите страницу при восстановлении сети.')
@@ -441,8 +448,31 @@ export default function MapPage() {
         return
       }
       const { data: adm } = await sb.rpc('is_admin')
-      if (adm === true) setRealAdmin(true)
+      if (!disposed && adm === true) setRealAdmin(true)
       await fetchAll()
+      if (disposed) return
+
+      // E-03: Подписываемся ПОСЛЕ ensureAuth() и восстановления gameSessionId,
+      // чтобы канал открывался с валидным JWT (RLS требует authenticated).
+      // ВАЖНО: у таблицы diplomacy НЕТ колонки session_id — передача фильтра
+      // session_id=eq.<sid> для diplomacy ломала подписку всего канала map-rt-v3!
+      const sid = localStorage.getItem('gameSessionId')
+      const roomFilter = (table: string, column: string) =>
+        sid ? { event: '*' as const, schema: 'public' as const, table, filter: `${column}=eq.${sid}` }
+            : { event: '*' as const, schema: 'public' as const, table }
+      const forRoom = (p: any, column: string) => !sid || p.eventType === 'DELETE' || (!!p.new?.[column] && p.new[column] === sid)
+
+      activeChannel = sb.channel(`map-rt-v3-${sid ?? 'global'}`)
+        .on('postgres_changes', roomFilter('territories', 'session_id'),   p => { if (forRoom(p, 'session_id')) applyChange('territories', p) })
+        .on('postgres_changes', roomFilter('buildings', 'session_id'),     p => { if (forRoom(p, 'session_id')) applyChange('buildings', p) })
+        .on('postgres_changes', roomFilter('hex_resources', 'session_id'), p => { if (forRoom(p, 'session_id')) applyChange('hex_resources', p) })
+        .on('postgres_changes', roomFilter('players', 'game_session_id'), p => { if (forRoom(p, 'game_session_id')) applyChange('players', p) })
+        .on('postgres_changes', roomFilter('map_tanks', 'session_id'),     p => { if (forRoom(p, 'session_id')) applyChange('map_tanks', p) })
+        .on('postgres_changes', roomFilter('map_terrain', 'session_id'),   p => { if (forRoom(p, 'session_id')) applyChange('map_terrain', p) })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'diplomacy' }, p => applyChange('diplomacy', p))
+        .on('postgres_changes', sid ? { event: '*', schema: 'public', table: 'game_sessions', filter: `id=eq.${sid}` }
+                                    : { event: '*', schema: 'public', table: 'game_sessions' }, p => applyChange('game_sessions', p))
+        .subscribe()
     })()
 
     // ── Realtime: обновляем ТОЛЬКО изменившуюся таблицу ──
@@ -497,27 +527,10 @@ export default function MapPage() {
       }
     }
 
-    // E-03: Realtime слушаем ТОЛЬКО события своей комнаты (серверный filter). Раньше
-    // подписка шла на все комнаты и каждая строка любой партии шла каждому игроку.
-    // Строки с session_id null (легаси) не нужны при работающей комнатной схеме; если
-    // комнаты ещё нет (sid === null) — фильтра нет и карта работает как раньше.
-    const sid = localStorage.getItem('gameSessionId')
-    const roomFilter = (table: string, column: string) =>
-      sid ? { event: '*' as const, schema: 'public' as const, table, filter: `${column}=eq.${sid}` }
-          : { event: '*' as const, schema: 'public' as const, table }
-    const forRoom = (p: any, column: string) => !sid || p.eventType === 'DELETE' || (!!p.new?.[column] && p.new[column] === sid)
-    const ch = sb.channel(`map-rt-v3-${sid ?? 'global'}`)
-      .on('postgres_changes', roomFilter('territories', 'session_id'),   p => { if (forRoom(p, 'session_id')) applyChange('territories', p) })
-      .on('postgres_changes', roomFilter('buildings', 'session_id'),     p => { if (forRoom(p, 'session_id')) applyChange('buildings', p) })
-      .on('postgres_changes', roomFilter('hex_resources', 'session_id'), p => { if (forRoom(p, 'session_id')) applyChange('hex_resources', p) })
-      .on('postgres_changes', roomFilter('players', 'game_session_id'), p => { if (forRoom(p, 'game_session_id')) applyChange('players', p) })
-      .on('postgres_changes', roomFilter('map_tanks', 'session_id'),     p => { if (forRoom(p, 'session_id')) applyChange('map_tanks', p) })
-      .on('postgres_changes', roomFilter('map_terrain', 'session_id'),   p => { if (forRoom(p, 'session_id')) applyChange('map_terrain', p) })
-      .on('postgres_changes', { ...roomFilter('diplomacy', 'session_id'), event: 'INSERT' }, p => { if (forRoom(p, 'session_id')) applyChange('diplomacy', p) })
-      .on('postgres_changes', sid ? { event: '*', schema: 'public', table: 'game_sessions', filter: `id=eq.${sid}` }
-                                  : { event: '*', schema: 'public', table: 'game_sessions' }, p => applyChange('game_sessions', p))
-      .subscribe()
-    return () => { sb.removeChannel(ch) }
+    return () => {
+      disposed = true
+      if (activeChannel) sb.removeChannel(activeChannel)
+    }
   }, [])
 
   // Подписка на новые события
@@ -624,24 +637,71 @@ export default function MapPage() {
 
   useEffect(() => {
     // Тик производства ГЛОБАЛЬНЫЙ (app/components/GlobalProduction.tsx, считает сервер).
-    // Здесь только честный обратный отсчёт: считаем от момента, когда мы ПОСЛЕДНИЙ раз
-    // увидели начисление (см. эффект ниже). Пока тика не видели — показываем «—»,
-    // а не выдуманные 60 секунд, как раньше.
+    // Инициализируем отметку последнего тика из sessionStorage или текущего момента,
+    // и синхронизируемся по событиям GlobalProduction + Realtime.
+    try {
+      const savedTs = Number(sessionStorage.getItem('nexusLastTickAt'))
+      if (savedTs > 0 && Date.now() - savedTs < SERVER_BALANCE.TICK_SECONDS * 1000) {
+        lastTickAt.current = savedTs
+      } else if (lastTickAt.current === null) {
+        lastTickAt.current = Date.now()
+      }
+    } catch {
+      if (lastTickAt.current === null) lastTickAt.current = Date.now()
+    }
+
+    const onEconomyTick = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail
+      if (!detail) return
+      const now = Date.now()
+      if (detail.ok) {
+        lastTickAt.current = now
+        setTimeLeft(SERVER_BALANCE.TICK_SECONDS)
+        fetchAll()
+      } else if (detail.reason === 'too_soon') {
+        if (typeof detail.nextIn === 'number' && detail.nextIn > 0) {
+          lastTickAt.current = now - Math.max(0, SERVER_BALANCE.TICK_SECONDS - detail.nextIn) * 1000
+        } else if (
+          lastTickAt.current === null ||
+          now - lastTickAt.current >= SERVER_BALANCE.TICK_SECONDS * 1000
+        ) {
+          // Если сервер ещё не вернул next_in, но отсчёт дошёл до 0:00 и сервер ответил too_soon,
+          // сдвигаем цикл на шаг опроса (15 с), чтобы таймер не зависал на 0:00.
+          lastTickAt.current = now - (SERVER_BALANCE.TICK_SECONDS - 15) * 1000
+        }
+      } else if (detail.reason === 'session_finished' || detail.reason === 'round_finished') {
+        fetchAll()
+      }
+    }
+
+    window.addEventListener('nexus:economy-tick', onEconomyTick)
+
     const interval = setInterval(() => {
       if (lastTickAt.current === null) { setTimeLeft(-1); return }
       const elapsed = Math.floor((Date.now() - lastTickAt.current) / 1000)
-      setTimeLeft(Math.max(0, SERVER_BALANCE.TICK_SECONDS - elapsed))
+      const remaining = Math.max(0, SERVER_BALANCE.TICK_SECONDS - elapsed)
+      setTimeLeft(remaining)
+      if (remaining === 0) {
+        window.dispatchEvent(new Event('nexus:request-economy-tick'))
+      }
     }, 1000)
-    return () => clearInterval(interval)
+
+    return () => {
+      window.removeEventListener('nexus:economy-tick', onEconomyTick)
+      clearInterval(interval)
+    }
   }, [])
 
-  // Определяем момент тика по росту ресурсов, которые увеличивает ТОЛЬКО тик
-  // (налоги, население, добыча). Списания (постройка) их лишь уменьшают.
+  // Определяем момент тика от других клиентов по росту ресурсов, которые увеличивает ТОЛЬКО тик
+  // (налоги и население — они не начисляются разовым бонусом при захвате гекса).
   useEffect(() => {
     if (!myGP) return
-    const snap = [myGP.tax_reserve, myGP.population, myGP.bricks_reserve, myGP.steel_reserve, myGP.energy_reserve].map(v => Number(v) || 0)
+    const snap = [myGP.tax_reserve, myGP.population].map(v => Number(v) || 0)
     const prev = prevTickSnap.current
-    if (prev && snap.some((v, i) => v > prev[i])) lastTickAt.current = Date.now()
+    if (prev && snap.some((v, i) => v > prev[i])) {
+      lastTickAt.current = Date.now()
+      try { sessionStorage.setItem('nexusLastTickAt', String(lastTickAt.current)) } catch {}
+    }
     prevTickSnap.current = snap
   }, [myGP])
 

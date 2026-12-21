@@ -21,3 +21,23 @@ where code ~ '^(HACK|NEG|DEL)'
 
 -- Проверка: остались только настоящие комнаты
 select code, status from public.game_sessions order by created_at desc;
+
+
+-- ============================================================
+--  E-14: КОМНАТЫ, СОЗДАННЫЕ ПРИ ДИАГНОСТИКЕ 2026-12-21
+--
+--  Их создали проверочные запросы к join_game_room/create_game_room
+--  (чтобы убедиться, что вход в комнату работает). Они висят в
+--  «Открытых комнатах» как настоящие — удаляем.
+--  ВАЖНО: DF3T5K — НАСТОЯЩАЯ игра, её не трогаем.
+-- ============================================================
+delete from public.players
+where game_session_id in (
+  select id from public.game_sessions
+  where code in ('TJ3SA7', 'WNY43Q', 'FDAZTH', '2CSMY4')
+);
+
+delete from public.game_sessions
+where code in ('TJ3SA7', 'WNY43Q', 'FDAZTH', '2CSMY4');
+
+select code, status from public.game_sessions order by created_at desc;

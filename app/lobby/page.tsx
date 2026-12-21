@@ -2,9 +2,19 @@
 import { useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { GOVERNMENT_TYPES, PRESET_COLORS } from '../map/constants'
-import { ensureAuth } from '@/lib/auth'
+import { ensureAuth, getAuthError } from '@/lib/auth'
 import { supabase as sb } from '@/lib/supabase'
+import { isNetworkError } from '@/lib/net'
+import { callRpc, callTable, isUnauthorizedError } from '@/lib/dbw'
 import { confirmDialog } from '../components/Notifications'
+
+/** Текст ошибки, когда войти в аккаунт не удалось. Сеть — отдельной фразой. */
+function authFailText(): string {
+  const why = getAuthError() || ''
+  if (/нет связи|не ответил/i.test(why))
+    return 'Связь с сервером прервалась — проверьте интернет и повторите'
+  return 'Не удалось войти в аккаунт. Обновите страницу.'
+}
 
 function NameColorForm({ playerName, setPlayerName, playerColor, setPlayerColor }: {
   playerName: string
@@ -98,7 +108,11 @@ function describeDbError(err: any): string {
   const msg = String(err.message || err)
   const code = String(err.code || '')
 
-  if (msg.includes('fetch failed') || msg.includes('Failed to fetch'))
+  // E-14: «запрос ушёл без входа» проверяем РАНЬШЕ RLS: сервер проверяет
+  // вход первым делом, и без JWT любой запрос выглядит как «нужна политика».
+  if (isUnauthorizedError(err))
+    return 'вход на сервере не подтвердился — проверьте интернет и повторите (обновите страницу)'
+  if (isNetworkError(err))
     return 'нет связи с базой Supabase. Проверьте интернет и адрес проекта в .env.local'
   if (code === '42P01' || msg.includes('does not exist') || msg.includes('relation'))
     return 'таблица не найдена — в базе не созданы таблицы (нужен SQL-скрипт со схемой)'
@@ -152,11 +166,11 @@ export default function LobbyPage() {
   const loadRooms = async () => {
     setRoomsLoading(true)
     setRoomsError('')
-    const { data, error: lsErr } = await sb.from('game_sessions')
-      .select(SESSION_LIST_COLS)
-      .in('status', ['lobby', 'active'])
-      .order('created_at', { ascending: false })
-      .limit(30)
+    const { data, error: lsErr } = await callTable('game_sessions', q =>
+      q.select(SESSION_LIST_COLS)
+        .in('status', ['lobby', 'active'])
+        .order('created_at', { ascending: false })
+        .limit(30))
 
     if (lsErr) {
       // Отдельное состояние roomsError: не затираем им активные игровые ошибки
@@ -171,9 +185,9 @@ export default function LobbyPage() {
     // Считаем игроков в каждой комнате одним запросом (только id комнаты)
     const counts: Record<string, number> = {}
     if (list.length) {
-      const { data: pls, error: plErr } = await sb.from('players')
-        .select('game_session_id')
-        .in('game_session_id', list.map((s: any) => s.id))
+      const { data: pls, error: plErr } = await callTable('players', q =>
+        q.select('game_session_id')
+          .in('game_session_id', list.map((s: any) => s.id)))
       if (plErr) {
         // Всё равно показываем комнаты, чтобы в них можно было войти по коду
         console.error('Ошибка подсчёта игроков в комнатах:', plErr)
@@ -415,13 +429,15 @@ export default function LobbyPage() {
 
   const createRoom = async () => {
     if (!playerName.trim()) { setError('Введите имя!'); return }
+    // E-14: без подтверждённого uid запрос уйдёт анонимно и сервер ответит
+    // «Требуется вход в аккаунт» (код 42501) — раньше это выдавалось за RLS.
     const uid = authUid || await ensureAuth()
-    if (!uid) { setError('Не удалось войти в аккаунт. Обновите страницу.'); return }
+    if (!uid) { setError(authFailText()); return }
     setLoading(true)
     setError('')
 
     // A-16: Атомарное создание комнаты + игрока-хоста одной серверной транзакцией
-    const { data: res, error: rpcErr } = await sb.rpc('create_game_room', {
+    const { data: res, error: rpcErr } = await callRpc('create_game_room', {
       p_name: playerName.trim(),
       p_color: playerColor,
       p_gov: govType,
@@ -432,7 +448,9 @@ export default function LobbyPage() {
         rpcErr
           ? (/function|schema cache/i.test(rpcErr.message)
               ? 'База не обновлена: запустите supabase-p0-complete.sql в Supabase SQL Editor.'
-              : 'Ошибка создания комнаты: ' + describeDbError(rpcErr))
+              : isNetworkError(rpcErr)
+                ? 'Нет связи с сервером — проверьте интернет и нажмите «Создать» ещё раз'
+                : 'Ошибка создания комнаты: ' + describeDbError(rpcErr))
           : 'Не удалось создать комнату'
       )
       setLoading(false)
@@ -464,10 +482,12 @@ const joinRoom = async () => {
     return
   }
 
+  // E-14: проверяем вход ДО запроса: без него сервер ответит 42501, и игрок
+  // увидит «нужна политика RLS» вместо честной причины.
   const uid = authUid || await ensureAuth()
 
   if (!uid) {
-    setError('Не удалось войти в аккаунт. Обновите страницу.')
+    setError(authFailText())
     return
   }
 
@@ -476,7 +496,7 @@ const joinRoom = async () => {
 
   // A-16: «Найти или создать» — если у аккаунта уже есть государство в этой комнате,
   // сервер вернёт его без создания дубля!
-  const { data: res, error: rpcErr } = await sb.rpc('join_game_room', {
+  const { data: res, error: rpcErr } = await callRpc('join_game_room', {
     p_code: normalizedCode,
     p_name: playerName.trim(),
     p_color: playerColor,
@@ -484,6 +504,13 @@ const joinRoom = async () => {
   })
 
   if (rpcErr) {
+    // E-14: сетевой сбой на телефоне — отдельное понятное сообщение,
+    // а не «Ошибка входа: ...». Вход в комнату можно просто повторить.
+    if (isNetworkError(rpcErr)) {
+      setError('Связь с сервером прервалась — проверьте интернет и нажмите «Войти» ещё раз')
+      setLoading(false)
+      return
+    }
     setError(
       /function|schema cache/i.test(rpcErr.message)
         ? 'База не обновлена: запустите supabase-p0-complete.sql в Supabase SQL Editor.'
@@ -530,7 +557,7 @@ const joinRoom = async () => {
       return 
     }
     
-    const { data: stRes, error: stErr } = await sb.rpc('start_game_session', {
+    const { data: stRes, error: stErr } = await callRpc('start_game_session', {
       p_session_id: session.id,
     })
     if (stErr || !(stRes as any)?.ok) {
@@ -572,7 +599,7 @@ const joinRoom = async () => {
     if (!ok) return
     setLeaving(true)
     try {
-      const { data, error } = await sb.rpc('leave_game_room', { p_player_id: myPlayer.id })
+      const { data, error } = await callRpc('leave_game_room', { p_player_id: myPlayer.id })
       if (error) {
         // До применения supabase-e-complete.sql функции нет — объясняем это, а не «ошибка»
         setError(
