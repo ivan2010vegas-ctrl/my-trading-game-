@@ -693,7 +693,7 @@ const joinRoom = async () => {
 
       const args: any = {
         p_name: name, p_color: playerColor, p_gov: govType,
-        p_private: false, p_password: null, p_max_players: 4, p_round_minutes: 15,
+        p_private: false, p_password: null, p_max_players: 6, p_round_minutes: 15,
       }
       let created = await callRpc('create_game_room', args)
       // если миграция длительности ещё не применена — создаём без неё
@@ -1022,9 +1022,9 @@ const joinRoom = async () => {
                     className="w-full bg-black/40 border border-amber-700/50 p-3 rounded-xl text-white font-bold outline-none focus:border-amber-500 placeholder:text-zinc-600"/>
                 )}
                 <div>
-                  <label className="text-[10px] font-black text-zinc-500 uppercase mb-1.5 block">Игроков в комнате</label>
+                  <label className="text-[10px] font-black text-zinc-500 uppercase mb-1.5 block">Игроков в комнате (2–8)</label>
                   <div className="flex gap-2">
-                    {[2, 3, 4].map(n => (
+                    {[2, 3, 4, 5, 6, 8].map(n => (
                       <button key={n} onClick={() => setMaxPlayers(n)}
                         className={`flex-1 py-2.5 rounded-xl font-black text-sm transition-all border-2 ${maxPlayers === n ? 'border-yellow-500 bg-yellow-500/10 text-yellow-300' : 'border-zinc-700 text-zinc-500'}`}>
                         {n}
@@ -1142,17 +1142,17 @@ const joinRoom = async () => {
             {/* Игроки */}
             <div className="bg-black/40 backdrop-blur-sm border border-white/10 rounded-3xl p-6">
               <div className="flex justify-between items-center mb-4">
-                <p className="text-[10px] font-black text-zinc-500 uppercase">Игроки {players.length}/4</p>
+                <p className="text-[10px] font-black text-zinc-500 uppercase">Игроки {players.length}/{session?.max_players || 4}</p>
                 <div className="flex items-center gap-3">
                   {/* E-22: хост может позвать бота, если людей мало */}
-                  {isHost && session.status === 'lobby' && players.length < 4 && (
+                  {isHost && session.status === 'lobby' && players.length < (session.max_players || 4) && (
                     <button onClick={addBot} disabled={addingBot}
                       className="text-[10px] font-black uppercase px-3 py-1.5 rounded-lg border border-sky-700/60 text-sky-300 hover:text-white hover:border-sky-400 hover:bg-sky-900/30 transition-all disabled:opacity-40">
                       {addingBot ? '⏳' : '🤖 + Бот'}
                     </button>
                   )}
                   <div className="flex gap-1">
-                  {Array.from({ length: 4 }, (_, i) => (
+                  {Array.from({ length: session.max_players || 4 }, (_, i) => (
                     <div key={i} className={`w-2 h-2 rounded-full ${i < players.length ? 'bg-green-500' : 'bg-zinc-800'}`}/>
                   ))}
                   </div>
@@ -1181,7 +1181,7 @@ const joinRoom = async () => {
                     </div>
                   )
                 })}
-                {Array.from({ length: Math.max(0, 4 - players.length) }, (_, i) => (
+                {Array.from({ length: Math.max(0, (session.max_players || 4) - players.length) }, (_, i) => (
                   <div key={i} className="border border-dashed border-white/5 rounded-2xl p-4 text-center text-zinc-700">
                     ⏳ Ожидание игрока...
                   </div>

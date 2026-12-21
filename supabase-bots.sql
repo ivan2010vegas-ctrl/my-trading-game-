@@ -1,3 +1,17 @@
+-- ⛔ E-37: защита от отката.
+-- Файл старше supabase-bots-v2.sql и supabase-round-time.sql: повторный запуск
+-- вернул бы бота v1 (без защитных обёрток), лимит ботов 4 и тик без проверки
+-- «последний выживший».
+do $stale$
+begin
+  if to_regprocedure('public._bot_safe_claim(uuid,integer,integer,boolean,numeric)') is not null
+     or to_regprocedure('public._check_elimination(uuid)') is not null then
+    raise exception 'ФАЙЛ УСТАРЕЛ: уже применены supabase-bots-v2.sql и/или supabase-round-time.sql. Повторный запуск откатил бы их. См. SQL-ПОРЯДОК.md'
+      using errcode = 'P0001';
+  end if;
+end
+$stale$;
+
 -- ============================================================
 --  NEXUS — БОТЫ (E-22)
 --

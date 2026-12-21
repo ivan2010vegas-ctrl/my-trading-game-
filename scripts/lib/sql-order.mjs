@@ -31,4 +31,5 @@ export const SQL_ORDER = [
   'supabase-bots.sql',
   'supabase-bots-v2.sql',
   'supabase-round-time.sql',
+  'supabase-room-size.sql',
 ]

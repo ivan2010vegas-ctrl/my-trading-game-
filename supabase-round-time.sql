@@ -81,7 +81,7 @@ begin
   end if;
 
   -- E-23: игроков в комнате 2..4
-  v_max := least(4, greatest(2, coalesce(p_max_players, 4)));
+  v_max := least(8, greatest(2, coalesce(p_max_players, 4)));   -- E-36: до 8 игроков
 
   -- E-25: длительность матча 5..180 минут (по умолчанию 60)
   v_round := least(180, greatest(5, coalesce(p_round_minutes, 60))) * 60;
