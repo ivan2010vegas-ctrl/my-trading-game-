@@ -78,6 +78,11 @@ export default function GlobalProduction() {
             emitTickEvent({ ok: false, reason, nextIn: 0, ts: now, data: res })
           } else if (res.ok) {
             try { sessionStorage.setItem('nexusLastTickAt', String(now)) } catch {}
+            // QoL: налог сам переезжает в казну — не нужно жать «Собрать налоги»
+            // каждую минуту. Резерв всё равно виден в «Моих ресурсах».
+            if (mapPlayerId) {
+              try { await supabase.rpc('collect_my_taxes', { p_player_id: mapPlayerId }) } catch {}
+            }
             emitTickEvent({ ok: true, reason: null, nextIn: nextIn ?? 60, ts: now, data: res })
             console.debug('Экономический тик выполнен:', data)
           } else if (reason === 'too_soon') {

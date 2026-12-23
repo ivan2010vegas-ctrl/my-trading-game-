@@ -1,100 +1,68 @@
 'use client'
 import { useEffect, useRef, useState } from 'react'
 
+const DURATION = 550
+
 export function TankShellAnimation({ from, to, onDone }: {
   from: { x: number; y: number }
   to: { x: number; y: number }
   onDone: () => void
 }) {
   const [progress, setProgress] = useState(0)
-  const rafRef = useRef<number | null>(null)
-  const startRef = useRef<number>(0)
-  const DURATION = 500
+  const startRef = useRef(0)
 
   useEffect(() => {
+    let raf = 0
     const animate = (ts: number) => {
       if (!startRef.current) startRef.current = ts
       const p = Math.min((ts - startRef.current) / DURATION, 1)
       setProgress(p)
-      if (p < 1) rafRef.current = requestAnimationFrame(animate)
+      if (p < 1) raf = requestAnimationFrame(animate)
       else {
-  try {
-    const audio = new Audio('/sounds/explosion.mp3')
-    audio.volume = 0.5
-    audio.play()
-  } catch {}
-  onDone()
-}
+        try {
+          const audio = new Audio('/sounds/explosion.mp3')
+          audio.volume = 0.5
+          audio.play().catch(() => {}) // автоплей может быть запрещён браузером
+        } catch {}
+        onDone()
+      }
     }
-    rafRef.current = requestAnimationFrame(animate)
-    return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current) }
+    raf = requestAnimationFrame(animate)
+    return () => cancelAnimationFrame(raf)
   }, [])
 
-  const cx = from.x + (to.x - from.x) * progress
-  const cy = from.y + (to.y - from.y) * progress
+  const dx = to.x - from.x
+  const dy = to.y - from.y
+  const arc = Math.min(Math.hypot(dx, dy) * 0.14, 36)
+  const pos = (p: number) => ({ x: from.x + dx * p, y: from.y + dy * p - Math.sin(p * Math.PI) * arc })
 
-  // Угол полёта снаряда
-  const angle = Math.atan2(to.y - from.y, to.x - from.x) * 180 / Math.PI
-
-  // Хвост — несколько затухающих точек позади
-  const trail = Array.from({ length: 8 }, (_, i) => {
-    const tp = Math.max(0, progress - i * 0.06)
-    return {
-      x: from.x + (to.x - from.x) * tp,
-      y: from.y + (to.y - from.y) * tp,
-      r: Math.max(0.5, 4 - i * 0.5),
-      op: (1 - i / 8) * 0.7,
-      color: i < 2 ? '#fcd34d' : i < 5 ? '#f97316' : '#ef4444',
-    }
-  })
-
-  // Искры сбоку при полёте
-  const sparks = Array.from({ length: 4 }, (_, i) => {
-    const offset = (i % 2 === 0 ? 1 : -1) * (2 + i)
-    const perpAngle = Math.atan2(to.y - from.y, to.x - from.x) + Math.PI / 2
-    return {
-      x: cx + Math.cos(perpAngle) * offset,
-      y: cy + Math.sin(perpAngle) * offset,
-      r: 1 + Math.random(),
-      op: 0.6 * (1 - progress),
-    }
-  })
+  const head = pos(progress)
+  const prev = pos(Math.max(0, progress - 0.02))
+  const next = pos(Math.min(1, progress + 0.02))
+  const angle = Math.atan2(next.y - prev.y, next.x - prev.x) * 180 / Math.PI
+  const flash = Math.max(0, 1 - progress / 0.25) // вспышка у дула
 
   return (
     <g style={{ pointerEvents: 'none' }}>
-      {/* Хвост огня */}
-      {trail.map((t, i) => (
-        <circle key={i} cx={t.x} cy={t.y} r={t.r}
-          fill={t.color} opacity={t.op} />
-      ))}
-
-      {/* Дымовой след */}
-      {trail.slice(3).map((t, i) => (
-        <circle key={`smoke-${i}`} cx={t.x} cy={t.y} r={t.r * 2}
-          fill="#6b7280" opacity={t.op * 0.2} />
-      ))}
-
-      {/* Боковые искры */}
-      {progress > 0.1 && progress < 0.9 && sparks.map((s, i) => (
-        <circle key={`spark-${i}`} cx={s.x} cy={s.y} r={s.r}
-          fill="#fbbf24" opacity={s.op} />
-      ))}
-
-      {/* Сам снаряд — вытянутый по направлению */}
-      <g transform={`translate(${cx}, ${cy}) rotate(${angle})`}>
-        {/* Корпус снаряда */}
-        <ellipse cx={0} cy={0} rx={7} ry={3} fill="#dc2626" opacity={0.95} />
-        {/* Блик */}
-        <ellipse cx={-1} cy={-1} rx={4} ry={1.2} fill="white" opacity={0.25} />
-        {/* Нос */}
-        <ellipse cx={6} cy={0} rx={3} ry={2} fill="#fbbf24" opacity={1} />
-        {/* Огненное ядро */}
-        <circle cx={5} cy={0} r={1.5} fill="white" opacity={0.9} />
+      {flash > 0 && <circle cx={from.x} cy={from.y - 6} r={6 + (1 - flash) * 12} fill="#fde047" opacity={flash * 0.8} />}
+      {Array.from({ length: 12 }, (_, i) => {
+        const tp = progress - (i + 1) * 0.035
+        if (tp < 0) return null
+        const q = pos(tp)
+        const k = 1 - i / 12
+        return (
+          <g key={i}>
+            <circle cx={q.x} cy={q.y} r={2 + i * 0.45} fill="#9ca3af" opacity={k * 0.18} />
+            <circle cx={q.x} cy={q.y} r={3 * k} fill={i < 3 ? '#fde047' : '#f97316'} opacity={k * 0.8} />
+          </g>
+        )
+      })}
+      <g transform={`translate(${head.x}, ${head.y}) rotate(${angle})`}>
+        <ellipse rx={11} ry={6} fill="#f97316" opacity={0.2} />
+        <rect x={-6} y={-2.5} width={10} height={5} rx={1} fill="#52525b" />
+        <path d="M4,-2.5 Q10,0 4,2.5 Z" fill="#fbbf24" />
+        <rect x={-5} y={-1.8} width={8} height={1} fill="#fff" opacity={0.3} />
       </g>
-
-      {/* Свечение вокруг снаряда */}
-      <circle cx={cx} cy={cy} r={10} fill="#f97316" opacity={0.08} />
-      <circle cx={cx} cy={cy} r={6} fill="#fbbf24" opacity={0.12} />
     </g>
   )
 }

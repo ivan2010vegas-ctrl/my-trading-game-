@@ -100,6 +100,19 @@ body {
 }
 .nexus-backdrop { animation: nexus-backdrop .22s ease-out both; }
 
+/* Новый дом на карте «вырастает» из земли (SVG) */
+@keyframes nexus-building-rise {
+  0%   { opacity: 0; transform: scale(.6, .05); }
+  60%  { opacity: 1; transform: scale(.96, 1.12); }
+  80%  { transform: scale(1.03, .95); }
+  100% { opacity: 1; transform: scale(1); }
+}
+.nexus-building-rise {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: nexus-building-rise .8s cubic-bezier(.22,.9,.3,1) both;
+}
+
 /* ════════════════════════════════════════════════════════════
    ПРОКРУТКА
    ════════════════════════════════════════════════════════════ */

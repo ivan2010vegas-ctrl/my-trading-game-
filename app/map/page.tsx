@@ -171,28 +171,37 @@ function RocketAnimation({ from, to, onDone }: { from: {x:number,y:number}; to: 
     return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current) }
   }, [])
 
-  const cx = from.x + (to.x - from.x) * progress
-  const cy = from.y + (to.y - from.y) * progress - Math.sin(progress * Math.PI) * 80
-  const trail = Array.from({ length: 8 }, (_, i) => {
-    const tp = Math.max(0, progress - i * 0.025)
+  // плавный разгон и торможение + высокая дуга
+  const at = (p: number) => {
+    const e = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2
     return {
-      x: from.x + (to.x - from.x) * tp,
-      y: from.y + (to.y - from.y) * tp - Math.sin(tp * Math.PI) * 80,
-      op: (1 - i / 8) * 0.7
+      x: from.x + (to.x - from.x) * e,
+      y: from.y + (to.y - from.y) * e - Math.sin(e * Math.PI) * 80,
     }
-  })
+  }
+  const head = at(progress)
+  const prev = at(Math.max(0, progress - 0.02))
+  const next = at(Math.min(1, progress + 0.02))
+  const angle = Math.atan2(next.y - prev.y, next.x - prev.x) * 180 / Math.PI
 
   return (
     <g style={{ pointerEvents: 'none' }}>
-      {trail.map((t, i) => (
-        <circle key={i} cx={t.x} cy={t.y} r={4 - i * 0.4} fill="#f97316" opacity={t.op} />
-      ))}
-      <circle cx={cx} cy={cy} r={5} fill="#fcd34d" opacity={0.9} />
-      <text x={cx} y={cy + 1} textAnchor="middle" fontSize="18" style={{ userSelect: 'none' }}>🚀</text>
+      {Array.from({ length: 14 }, (_, i) => {
+        const tp = progress - (i + 1) * 0.022
+        if (tp < 0) return null
+        const q = at(tp)
+        return <circle key={i} cx={q.x} cy={q.y} r={2.5 + i * 0.4} fill={i < 3 ? '#f97316' : '#9ca3af'} opacity={(1 - i / 14) * 0.55} />
+      })}
+      <g transform={`translate(${head.x}, ${head.y}) rotate(${angle})`}>
+        <path d={`M-9,-2.5 L${-17 - Math.sin(progress * 60) * 3},0 L-9,2.5 Z`} fill="#fde047" />
+        <path d="M-9,-3 L-13,-7 L-4,-3 Z M-9,3 L-13,7 L-4,3 Z" fill="#dc2626" />
+        <rect x={-9} y={-3.2} width={15} height={6.4} rx={1.5} fill="#e4e4e7" />
+        <path d="M6,-3.2 Q14,0 6,3.2 Z" fill="#dc2626" />
+        <circle cx={1} cy={0} r={1.6} fill="#38bdf8" />
+      </g>
     </g>
   )
 }
-
 
 
 export default function MapPage() {
@@ -2132,6 +2141,18 @@ export default function MapPage() {
               </div>
 
               <div className="flex gap-3">
+                {/* QoL: сразу новая партия с ботами, без ручного лобби */}
+                <button
+                  onClick={() => {
+                    try { localStorage.setItem('nexusPlayAgain', '1') } catch {}
+                    localStorage.removeItem('gameSessionId')
+                    localStorage.removeItem('mapPlayerId')
+                    window.location.href = '/lobby'
+                  }}
+                  className="flex-1 py-3.5 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-black font-black text-sm transition-all"
+                >
+                  ⚡ Играть ещё
+                </button>
                 <button
                   onClick={() => setDismissedFinishModal(true)}
                   className="flex-1 py-3.5 rounded-2xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 font-bold text-sm transition-all"

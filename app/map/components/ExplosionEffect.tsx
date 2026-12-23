@@ -1,97 +1,63 @@
 'use client'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+
+const DURATION = 850
+const easeOut = (t: number) => 1 - Math.pow(1 - t, 4)
 
 export function ExplosionEffect({ x, y, onDone }: { x: number; y: number; onDone: () => void }) {
-  const [frame, setFrame] = useState(0)
+  const [t, setT] = useState(0)
+  const startRef = useRef(0)
 
   useEffect(() => {
-    const interval = setInterval(() => {
-      setFrame(f => {
-        if (f >= 16) { clearInterval(interval); onDone(); return f }
-        return f + 1
-      })
-    }, 50)
-    return () => clearInterval(interval)
+    let raf = 0
+    const tick = (ts: number) => {
+      if (!startRef.current) startRef.current = ts
+      const p = Math.min((ts - startRef.current) / DURATION, 1)
+      setT(p)
+      if (p < 1) raf = requestAnimationFrame(tick)
+      else onDone()
+    }
+    raf = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(raf)
   }, [])
 
-  const r1 = [0,4,10,18,26,34,40,45,48,50,49,46,42,37,30,20,10,0][frame] || 0
-  const r2 = [0,0,5,12,20,28,35,40,44,46,45,42,38,33,26,18,8,0][frame]  || 0
-  const r3 = [0,0,0,6,14,22,29,35,39,42,41,38,34,29,22,14,6,0][frame]  || 0
-  const op = [0,1,0.95,0.9,0.88,0.85,0.8,0.75,0.7,0.6,0.5,0.4,0.3,0.2,0.15,0.1,0.05,0][frame] || 0
+  if (t >= 1) return null
 
-  const sparks = 12
-  const debris = 6
+  const grow = easeOut(Math.min(t / 0.45, 1))
+  const fade = t < 0.08 ? t / 0.08 : 1 - Math.pow((t - 0.08) / 0.92, 2)
+  const R = 40 * grow
 
   return (
     <g style={{ pointerEvents: 'none' }}>
-      {/* Дымовое облако */}
-      <circle cx={x} cy={y - r1 * 0.3} r={r1 * 2.5} fill="#1f2937" opacity={op * 0.12} />
-      <circle cx={x - r1 * 0.4} cy={y - r1 * 0.5} r={r1 * 1.8} fill="#374151" opacity={op * 0.10} />
-      <circle cx={x + r1 * 0.3} cy={y - r1 * 0.4} r={r1 * 1.5} fill="#1f2937" opacity={op * 0.08} />
-
-      {/* Ударная волна */}
-      <circle cx={x} cy={y} r={r1 * 2.8} fill="none"
-        stroke="#f97316" strokeWidth={2} opacity={op * 0.3} />
-      <circle cx={x} cy={y} r={r1 * 2.2} fill="none"
-        stroke="#fbbf24" strokeWidth={1.5} opacity={op * 0.4} />
-
-      {/* Внешнее зарево */}
-      <circle cx={x} cy={y} r={r1 * 1.8} fill="#7f1d1d" opacity={op * 0.2} />
-
-      {/* Огненный шар */}
-      <circle cx={x} cy={y} r={r1} fill="#b91c1c" opacity={op * 0.9} />
-      <circle cx={x} cy={y} r={r2} fill="#ea580c" opacity={op} />
-      <circle cx={x} cy={y} r={r3} fill="#f97316" opacity={op} />
-
-      {/* Ядро */}
-      {r3 > 0 && (
-        <circle cx={x} cy={y} r={r3 * 0.5} fill="#fcd34d" opacity={op} />
-      )}
-      {r3 > 0 && (
-        <circle cx={x} cy={y} r={r3 * 0.2} fill="white" opacity={op * 0.9} />
-      )}
-
-      {/* Искры */}
-      {frame > 1 && frame < 14 && Array.from({ length: sparks }, (_, i) => {
-        const angle = (i / sparks) * Math.PI * 2 + frame * 0.1
-        const dist = r1 * (1.3 + (i % 3) * 0.3)
-        const size = 1.5 + (i % 3)
-        return (
-          <circle key={i}
-            cx={x + Math.cos(angle) * dist}
-            cy={y + Math.sin(angle) * dist}
-            r={size} fill={i % 2 === 0 ? '#fbbf24' : '#f97316'}
-            opacity={op * 0.95} />
-        )
+      {/* след на земле */}
+      <ellipse cx={x} cy={y + 8} rx={R * 0.9} ry={R * 0.3} fill="#0c0a09" opacity={fade * 0.45} />
+      {/* дым поднимается и расширяется */}
+      {[[-0.5, 1.1], [0.45, 0.95], [0, 1.3]].map(([dx, s], i) => (
+        <circle key={i} cx={x + dx * R} cy={y - t * 34 - i * 4} r={R * s * (0.6 + t * 0.5)}
+          fill="#374151" opacity={fade * 0.22} />
+      ))}
+      {/* ударная волна */}
+      <circle cx={x} cy={y} r={95 * easeOut(t)} fill="none" stroke="#fbbf24"
+        strokeWidth={3 * (1 - t)} opacity={(1 - t) * 0.6} />
+      {/* огненный шар */}
+      <circle cx={x} cy={y} r={R} fill="#b91c1c" opacity={fade * 0.85} />
+      <circle cx={x} cy={y - 2} r={R * 0.75} fill="#ea580c" opacity={fade} />
+      <circle cx={x} cy={y - 3} r={R * 0.5} fill="#f59e0b" opacity={fade} />
+      <circle cx={x} cy={y - 3} r={R * 0.28 * (1 - t)} fill="#fff7ed" opacity={fade} />
+      {/* искры */}
+      {Array.from({ length: 12 }, (_, i) => {
+        const a = (i / 12) * Math.PI * 2 + (i % 3) * 0.2
+        const d = easeOut(t) * (48 + (i % 3) * 16)
+        return <circle key={i} cx={x + Math.cos(a) * d} cy={y + Math.sin(a) * d + t * t * 18}
+          r={(2.4 - (i % 3) * 0.4) * (1 - t)} fill={i % 2 ? '#f97316' : '#fde047'} />
       })}
-
-      {/* Обломки */}
-      {frame > 3 && frame < 14 && Array.from({ length: debris }, (_, i) => {
-        const angle = (i / debris) * Math.PI * 2
-        const dist = r1 * (0.8 + i * 0.15)
-        return (
-          <rect key={i}
-            x={x + Math.cos(angle) * dist - 1.5}
-            y={y + Math.sin(angle) * dist - 1.5}
-            width={3} height={3} rx={0.5}
-            fill="#78350f" opacity={op * 0.8}
-            transform={`rotate(${frame * 20 + i * 60}, ${x + Math.cos(angle) * dist}, ${y + Math.sin(angle) * dist})`}
-          />
-        )
-      })}
-
-      {/* Световые лучи */}
-      {frame < 5 && Array.from({ length: 8 }, (_, i) => {
-        const angle = (i / 8) * Math.PI * 2
-        return (
-          <line key={i}
-            x1={x} y1={y}
-            x2={x + Math.cos(angle) * r1 * 3}
-            y2={y + Math.sin(angle) * r1 * 3}
-            stroke="#fcd34d" strokeWidth={1.5}
-            opacity={op * 0.4 * (1 - frame / 5)}
-            strokeLinecap="round" />
-        )
+      {/* обломки летят по дуге */}
+      {Array.from({ length: 6 }, (_, i) => {
+        const a = (i / 6) * Math.PI * 2 + 0.5
+        const px = x + Math.cos(a) * easeOut(t) * (30 + i * 5)
+        const py = y + Math.sin(a) * easeOut(t) * 22 - Math.sin(t * Math.PI) * 24
+        return <rect key={i} x={px - 1.5} y={py - 1.5} width={3} height={3} fill="#78350f"
+          opacity={1 - t * t} transform={`rotate(${t * 540 + i * 60} ${px} ${py})`} />
       })}
     </g>
   )

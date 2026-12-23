@@ -345,6 +345,10 @@ export default function LobbyPage() {
       const savedPlayerId  = localStorage.getItem('mapPlayerId')
       if (savedSessionId && savedPlayerId) {
         await loadSession(savedSessionId, savedPlayerId)
+      } else if (localStorage.getItem('nexusPlayAgain') === '1') {
+        // QoL: после «Играть ещё» сразу собираем новую партию с ботами
+        localStorage.removeItem('nexusPlayAgain')
+        if (!cancelled) void quickGame()
       }
     })()
     return () => { cancelled = true }
@@ -689,6 +693,7 @@ const joinRoom = async () => {
       if (!uid) { setError(authFailText()); return }
 
       const name = playerName.trim() || 'Правитель'
+      try { localStorage.setItem('nexusLastName', name) } catch {}
       if (!playerName.trim()) setPlayerName(name)
 
       const args: any = {

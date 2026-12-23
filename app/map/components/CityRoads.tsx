@@ -9,12 +9,6 @@ export function CityRoads({ cities }: { cities: City[] }) {
     <g style={{ pointerEvents: 'none', userSelect: 'none' }}>
       <style>{`
         @keyframes drawRoad { to { stroke-dashoffset: 0; } }
-        @keyframes carMove {
-          0%   { opacity: 0; }
-          5%   { opacity: 1; }
-          95%  { opacity: 1; }
-          100% { opacity: 0; }
-        }
         .road-animate { animation: drawRoad 1.5s ease forwards; }
       `}</style>
 
@@ -50,17 +44,22 @@ export function CityRoads({ cities }: { cities: City[] }) {
               strokeLinecap="round"
               className="road-animate" />
 
-            {/* Машинка */}
-            <g style={{
-              animation: `carMove ${3 + (i % 3)}s ${i * 0.7}s infinite`,
-              transformOrigin: `${c1.x}px ${c1.y + 5}px`
-            }}>
-              <rect
-                x={c1.x + (c2.x - c1.x) * 0.4 - 3}
-                y={c1.y + (c2.y - c1.y) * 0.4 + 2}
-                width={6} height={3} rx={1}
-                fill="#fbbf24" opacity={0.9}
-              />
+            {/* Машинка: едет от города к городу */}
+            <style>{`
+              @keyframes car-${c1.col}-${c1.row}-${c2.col}-${c2.row} {
+                0%   { transform: translate(0px, 0px); opacity: 0; }
+                10%  { opacity: 1; }
+                90%  { opacity: 1; }
+                100% { transform: translate(${c2.x - c1.x}px, ${c2.y - c1.y}px); opacity: 0; }
+              }
+            `}</style>
+            <g style={{ animation: `car-${c1.col}-${c1.row}-${c2.col}-${c2.row} ${Math.max(3, dist / 22)}s ease-in-out ${i * 0.7}s infinite both` }}>
+              <g transform={`translate(${c1.x}, ${c1.y + 5}) rotate(${angle})`}>
+                <ellipse cx={0} cy={1.5} rx={5} ry={1.5} fill="#000" opacity={0.35} />
+                <rect x={-4} y={-2} width={8} height={4} rx={1.2} fill="#fbbf24" />
+                <rect x={0} y={-1.5} width={2} height={3} rx={0.4} fill="#1f2937" />
+                <circle cx={4.5} cy={0} r={0.9} fill="#fef9c3" />
+              </g>
             </g>
           </g>
         )
